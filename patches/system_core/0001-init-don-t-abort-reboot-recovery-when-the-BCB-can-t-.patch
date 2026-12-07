@@ -1,0 +1,34 @@
+From 361efa62732ff8cacab01decfde02b206cf042b9 Mon Sep 17 00:00:00 2001
+From: Lilobast <Lilobast@users.noreply.github.com>
+Date: Sun, 15 Nov 2026 18:18:41 +0100
+Subject: [PATCH] init: don't abort reboot,recovery when the BCB can't be
+ written
+
+Devices without a misc partition (Samsung j3y17lte) never rebooted to recovery:
+init returned after 'Failed to set bootloader message'. The bootloader picks up
+recovery from the kernel reboot reason, so log and continue.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Change-Id: I7c10d64ada64bcfaf9e80b4790003e97a1f83882
+---
+ init/reboot.cpp | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/init/reboot.cpp b/init/reboot.cpp
+index 2db0889..5d3bc02 100644
+--- a/init/reboot.cpp
++++ b/init/reboot.cpp
+@@ -1000,8 +1000,9 @@ void HandlePowerctlMessage(const std::string& command) {
+                 if (!CommandIsPresent(&boot)) {
+                     strlcpy(boot.command, "boot-recovery", sizeof(boot.command));
+                     if (std::string err; !write_bootloader_message(boot, &err)) {
++                        // Devices without a misc partition (Samsung) still reach recovery
++                        // through the kernel reboot reason: don't abort the reboot.
+                         LOG(ERROR) << "Failed to set bootloader message: " << err;
+-                        return;
+                     }
+                 }
+             } else if (reboot_target == "sideload" || reboot_target == "sideload-auto-reboot" ||
+-- 
+2.25.1
+

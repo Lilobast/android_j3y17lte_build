@@ -1,0 +1,33 @@
+From 1787e4673f632d189a4cab915db890733d6ee3b1 Mon Sep 17 00:00:00 2001
+From: Lilobast <Lilobast@users.noreply.github.com>
+Date: Mon, 16 Nov 2026 17:01:58 +0100
+Subject: [PATCH] power: allow devices to opt out of toggling the touch input
+ devices
+
+With POWER_NO_INPUT_TOGGLE defined (in samsung_power.h) the HAL doesn't
+look up sec_touchscreen/sec_touchkey, so setInteractive() never writes their
+'enabled' nodes. On the Galaxy J3 2017 (Exynos 7570) enabling the
+touchscreen waits for the panel, which is only powered on after
+setInteractive(true) returns: the call hung for the 30 s driver timeout and
+blocked input (power key, touch) on every wake-up.
+---
+ hidl/power/Power.cpp | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/hidl/power/Power.cpp b/hidl/power/Power.cpp
+index b8418f1..d76d594 100644
+--- a/hidl/power/Power.cpp
++++ b/hidl/power/Power.cpp
+@@ -161,7 +161,9 @@ Return<int32_t> Power::getFeature(LineageFeature feature) {
+ }
+ 
+ void Power::initialize() {
++#ifndef POWER_NO_INPUT_TOGGLE
+     findInputNodes();
++#endif
+ 
+     current_profile = PowerProfile::BALANCED;
+ 
+-- 
+2.25.1
+

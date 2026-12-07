@@ -1,0 +1,42 @@
+From 56ce263c4485d084d8d03e32d467855cc516414f Mon Sep 17 00:00:00 2001
+From: Lilobast <Lilobast@users.noreply.github.com>
+Date: Sun, 15 Nov 2026 21:44:01 +0100
+Subject: [PATCH] hwc2on1adapter: build with the Samsung 100-byte hwc_layer_1_t
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Change-Id: Ib4e8bd05c938cc2a10536c30fac9e8be2235407c
+---
+ graphics/composer/2.1/utils/hwc2on1adapter/Android.bp         | 2 ++
+ graphics/composer/2.1/utils/hwc2on1adapter/HWC2On1Adapter.cpp | 3 +++
+ 2 files changed, 5 insertions(+)
+
+diff --git a/graphics/composer/2.1/utils/hwc2on1adapter/Android.bp b/graphics/composer/2.1/utils/hwc2on1adapter/Android.bp
+index ec7a0b9..9a536e5 100644
+--- a/graphics/composer/2.1/utils/hwc2on1adapter/Android.bp
++++ b/graphics/composer/2.1/utils/hwc2on1adapter/Android.bp
+@@ -20,6 +20,8 @@ cc_library_shared {
+     cflags: [
+         "-Wall",
+         "-Werror",
++        // Samsung Exynos HWC1: 100-byte hwc_layer_1_t (j3y17lte)
++        "-DHWC_LAYER_SAMSUNG_DATASPACE",
+     ],
+     cppflags: [
+         "-Wextra",
+diff --git a/graphics/composer/2.1/utils/hwc2on1adapter/HWC2On1Adapter.cpp b/graphics/composer/2.1/utils/hwc2on1adapter/HWC2On1Adapter.cpp
+index 3702171..5d9db7c 100644
+--- a/graphics/composer/2.1/utils/hwc2on1adapter/HWC2On1Adapter.cpp
++++ b/graphics/composer/2.1/utils/hwc2on1adapter/HWC2On1Adapter.cpp
+@@ -2123,6 +2123,9 @@ static int getHwc1Blending(HWC2::BlendMode blendMode) {
+ }
+ 
+ void HWC2On1Adapter::Layer::applyCommonState(hwc_layer_1_t& hwc1Layer) {
++#ifdef HWC_LAYER_SAMSUNG_DATASPACE
++    hwc1Layer.samsungDataSpace = 0; // HAL_DATASPACE_UNKNOWN
++#endif
+     auto minorVersion = mDisplay.getDevice().getHwc1MinorVersion();
+     hwc1Layer.blending = getHwc1Blending(mBlendMode);
+     hwc1Layer.displayFrame = mDisplayFrame;
+-- 
+2.25.1
+

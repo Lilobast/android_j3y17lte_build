@@ -1,0 +1,32 @@
+From c9c5083859cd58486b68556e5097ad4e01f941f1 Mon Sep 17 00:00:00 2001
+From: Lilobast <Lilobast@users.noreply.github.com>
+Date: Wed, 25 Nov 2026 17:43:28 +0100
+Subject: [PATCH] gps_debug.conf: Samsung SLSI XTRA/LTO and SUPL servers for
+ j3y17lte
+
+gpsd uses the framework PSDS (XTRA) interface; with no server configured
+it never gets assistance data and takes very long to get a first fix.
+
+Change-Id: I96f906c8def8a24a6b4614545bf8e91d5d77162f
+---
+ .../core/java/com/android/server/location/gps_debug.conf   | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/services/core/java/com/android/server/location/gps_debug.conf b/services/core/java/com/android/server/location/gps_debug.conf
+index 34ce96f3..1773663a 100644
+--- a/services/core/java/com/android/server/location/gps_debug.conf
++++ b/services/core/java/com/android/server/location/gps_debug.conf
+@@ -50,3 +50,10 @@
+ # Set bit 0x2 if NI GPS functionalities are to be locked
+ # default - non is locked for backward compatibility
+ #GPS_LOCK = 0
++
++# j3y17lte (Samsung SLSI GNSS): stock assistance servers. gpsd takes XTRA/LTO data through the framework
++# interface (gps.cfg Sif_UseFwXtraInterface=1); without a server it cold-starts unassisted.
++XTRA_SERVER_1=http://1.ssiloc.com:80/p2/22F3
++SUPL_HOST=supl.google.com
++SUPL_PORT=7275
++SUPL_MODE=1
+-- 
+2.25.1
+

@@ -1,0 +1,37 @@
+From eade5934b17ec65e8a136599182dc66bf2dbb7e1 Mon Sep 17 00:00:00 2001
+From: Lilobast <Lilobast@users.noreply.github.com>
+Date: Mon, 9 Nov 2026 04:37:07 +0100
+Subject: [PATCH] CameraSource: map the Exynos "nv21" video frame format
+
+Samsung Exynos camera HALs report video-frame-format=nv21, which hit
+CHECK(!"Unknown color format") and aborted mediaserver when recording.
+Map it to OMX_SEC_COLOR_FormatNV21Linear (0x7F000011), as the Exynos OMX
+encoders expect.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Change-Id: I2f1b12824f87e2b4d68be96b92102ae47acf506e
+---
+ media/libstagefright/CameraSource.cpp | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/media/libstagefright/CameraSource.cpp b/media/libstagefright/CameraSource.cpp
+index 3bca728..174a134 100644
+--- a/media/libstagefright/CameraSource.cpp
++++ b/media/libstagefright/CameraSource.cpp
+@@ -166,6 +166,13 @@ static int32_t getColorFormat(const char* colorFormat) {
+         return OMX_QCOM_COLOR_FormatYVU420SemiPlanar;
+     }
+ 
++    // Samsung Exynos camera HALs report "nv21"; their OMX encoders take it as
++    // OMX_SEC_COLOR_FormatNV21Linear.
++    if (!strcmp(colorFormat, "nv21")) {
++        static const int32_t OMX_SEC_COLOR_FormatNV21Linear = 0x7F000011;
++        return OMX_SEC_COLOR_FormatNV21Linear;
++    }
++
+     ALOGE("Uknown color format (%s), please add it to "
+          "CameraSource::getColorFormat", colorFormat);
+ 
+-- 
+2.25.1
+

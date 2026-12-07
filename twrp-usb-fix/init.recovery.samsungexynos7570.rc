@@ -1,0 +1,16 @@
+# j3y17lte TWRP: fix "USB device not recognized" after booting into TWRP.
+# The USB PLL clock waits ~10 s for the Wi-Fi chip (its firmware is on the
+# unmounted /system) before falling back to the AP clock; enumeration during
+# that window fails. /sbin/usb_reconnect.sh hides the device until the
+# fallback, then power-cycles the USB controller once, like a cable replug.
+service usb_reconnect /sbin/sh /sbin/usb_reconnect.sh
+    oneshot
+    disabled
+    seclabel u:r:recovery:s0
+
+on property:sys.usb.config=mtp,adb
+    start usb_reconnect
+
+# TWRP 3.7.0 never sets sys.usb.config: init.recovery.usb.rc enables adb directly "on fs"
+on boot
+    start usb_reconnect

@@ -1,0 +1,100 @@
+From 6566d000d1a0da6a5adb50c1f14e341dc08e9100 Mon Sep 17 00:00:00 2001
+From: Lilobast <Lilobast@users.noreply.github.com>
+Date: Thu, 26 Nov 2026 04:08:43 +0100
+Subject: [PATCH] renderengine: cheap shaders for a colour matrix without
+ colour management
+
+Night Light on a device without colour management (linear -> linear) went
+through the generic path: un-premultiply, identity EOTF/OOTF/OETF in highp,
+a full mat4 multiply, re-premultiply. Apply the matrix directly to the
+premultiplied colour instead, and when it only scales R, G and B (Night
+Light) use a single vector multiply (same result).
+
+Change-Id: I62cf5599fcb02bea475e72b2c4bed66c49b2e698
+---
+ libs/renderengine/gl/ProgramCache.cpp | 34 ++++++++++++++++++++++++++-
+ libs/renderengine/gl/ProgramCache.h   |  9 +++++++
+ 2 files changed, 42 insertions(+), 1 deletion(-)
+
+diff --git a/libs/renderengine/gl/ProgramCache.cpp b/libs/renderengine/gl/ProgramCache.cpp
+index 3ae35ec..27793c2 100644
+--- a/libs/renderengine/gl/ProgramCache.cpp
++++ b/libs/renderengine/gl/ProgramCache.cpp
+@@ -186,6 +186,19 @@ ProgramCache::Key ProgramCache::computeKey(const Description& description) {
+     needs.set(Key::Y410_BT2020_MASK,
+               description.isY410BT2020 ? Key::Y410_BT2020_ON : Key::Y410_BT2020_OFF);
+ 
++    if (description.hasOutputTransformMatrix() || description.hasColorMatrix()) {
++        const mat4 m = description.colorMatrix * description.outputTransformMatrix;
++        bool diagonal = true;
++        for (int col = 0; col < 4; col++) {
++            for (int row = 0; row < 4; row++) {
++                if (col != row && m[col][row] != 0.0f) diagonal = false;
++            }
++        }
++        if (m[3][3] != 1.0f) diagonal = false;
++        needs.set(Key::COLOR_MATRIX_DIAGONAL_MASK,
++                  diagonal ? Key::COLOR_MATRIX_DIAGONAL_ON : Key::COLOR_MATRIX_DIAGONAL_OFF);
++    }
++
+     if (needs.hasTransformMatrix() ||
+         (description.inputTransferFunction != description.outputTransferFunction)) {
+         switch (description.inputTransferFunction) {
+@@ -732,7 +745,26 @@ String8 ProgramCache::generateFragmentShader(const Key& needs) {
+         }
+     }
+ 
+-    if (needs.hasTransformMatrix() || (needs.getInputTF() != needs.getOutputTF())) {
++    // Colour matrix only (no colour management: linear -> linear, no input matrix, e.g. Night Light):
++    // one mediump multiply on the premultiplied colour, M * (c / a, 1) * a = M3 * c + t * a, instead of
++    // un-premultiplying (a divide) and running the identity EOTF/OOTF/OETF in highp on every pixel.
++    const bool colorMatrixOnly = needs.hasOutputTransformMatrix() && !needs.hasInputTransformMatrix() &&
++            needs.getInputTF() == Key::INPUT_TF_LINEAR && needs.getOutputTF() == Key::OUTPUT_TF_LINEAR;
++    if (colorMatrixOnly && needs.isColorMatrixDiagonal()) {
++        // Night Light: one vector multiply (a full mat4 is 4 vector ops per pixel, as much again as
++        // the texture fetch on a single-core Mali-T720)
++        fs << "gl_FragColor.rgb = clamp(gl_FragColor.rgb * vec3(outputTransformMatrix[0][0], "
++              "outputTransformMatrix[1][1], outputTransformMatrix[2][2]), 0.0, "
++           << (!needs.isOpaque() && needs.isPremultiplied() ? "gl_FragColor.a" : "1.0") << ");";
++    } else if (colorMatrixOnly) {
++        if (!needs.isOpaque() && needs.isPremultiplied()) {
++            fs << "gl_FragColor.rgb = clamp(vec3(outputTransformMatrix * gl_FragColor), 0.0, "
++                  "gl_FragColor.a);";
++        } else {
++            fs << "gl_FragColor.rgb = clamp(vec3(outputTransformMatrix * "
++                  "vec4(gl_FragColor.rgb, 1.0)), 0.0, 1.0);";
++        }
++    } else if (needs.hasTransformMatrix() || (needs.getInputTF() != needs.getOutputTF())) {
+         if (!needs.isOpaque() && needs.isPremultiplied()) {
+             // un-premultiply if needed before linearization
+             // avoid divide by 0 by adding 0.5/256 to the alpha channel
+diff --git a/libs/renderengine/gl/ProgramCache.h b/libs/renderengine/gl/ProgramCache.h
+index 901e631..80831af 100644
+--- a/libs/renderengine/gl/ProgramCache.h
++++ b/libs/renderengine/gl/ProgramCache.h
+@@ -117,6 +117,12 @@ public:
+             SHADOW_MASK = 1 << SHADOW_SHIFT,
+             SHADOW_OFF = 0 << SHADOW_SHIFT,
+             SHADOW_ON = 1 << SHADOW_SHIFT,
++
++            // colour matrix (with the output transform) only scales R, G and B: no mixing, no offset
++            COLOR_MATRIX_DIAGONAL_SHIFT = 14,
++            COLOR_MATRIX_DIAGONAL_MASK = 1 << COLOR_MATRIX_DIAGONAL_SHIFT,
++            COLOR_MATRIX_DIAGONAL_OFF = 0 << COLOR_MATRIX_DIAGONAL_SHIFT,
++            COLOR_MATRIX_DIAGONAL_ON = 1 << COLOR_MATRIX_DIAGONAL_SHIFT,
+         };
+ 
+         inline Key() : mKey(0) {}
+@@ -128,6 +134,9 @@ public:
+         }
+ 
+         inline bool isTexturing() const { return (mKey & TEXTURE_MASK) != TEXTURE_OFF; }
++        inline bool isColorMatrixDiagonal() const {
++            return (mKey & COLOR_MATRIX_DIAGONAL_MASK) == COLOR_MATRIX_DIAGONAL_ON;
++        }
+         inline bool hasTextureCoords() const { return isTexturing() && !drawShadows(); }
+         inline int getTextureTarget() const { return (mKey & TEXTURE_MASK); }
+         inline bool isPremultiplied() const { return (mKey & BLEND_MASK) == BLEND_PREMULT; }
+-- 
+2.25.1
+

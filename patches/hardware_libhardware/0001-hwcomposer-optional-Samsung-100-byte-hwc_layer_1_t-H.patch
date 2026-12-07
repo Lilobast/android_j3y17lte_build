@@ -1,0 +1,38 @@
+From 730cfa1fd7c827d62561e9ce781f5b303e7bd2e3 Mon Sep 17 00:00:00 2001
+From: Lilobast <Lilobast@users.noreply.github.com>
+Date: Sun, 15 Nov 2026 21:44:00 +0100
+Subject: [PATCH] hwcomposer: optional Samsung 100-byte hwc_layer_1_t
+ (HWC_LAYER_SAMSUNG_DATASPACE)
+
+Exynos HWC1 HALs (e.g. 7570 libexynosdisplay) walk hwLayers with a 100-byte
+stride: Samsung added a 32-bit dataspace field at offset 84. An AOSP-built
+hwc2on1adapter (96-byte layers) makes the HAL read garbage handles.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Change-Id: I251b666e5a49d9c407cfe7ad7cad883b185d9bb6
+---
+ include/hardware/hwcomposer.h | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/include/hardware/hwcomposer.h b/include/hardware/hwcomposer.h
+index 9eb1aaf..d4214ad 100644
+--- a/include/hardware/hwcomposer.h
++++ b/include/hardware/hwcomposer.h
+@@ -300,6 +300,14 @@ typedef struct hwc_layer_1 {
+      * For 32-bit mode, this struct is 96 bytes, and needs to be padded as such
+      * to maintain binary compatibility.
+      */
++#ifdef HWC_LAYER_SAMSUNG_DATASPACE
++    /*
++     * Samsung Exynos HWC1 builds use a 100-byte layer: one extra 32-bit field
++     * (dataspace) at offset 84. Only HWC1 shims talking to such HALs
++     * (hwc2on1adapter) define this.
++     */
++    int32_t samsungDataSpace;
++#endif
+     uint8_t reserved[96 - 84];
+ #endif
+ 
+-- 
+2.25.1
+

@@ -1,0 +1,49 @@
+From 5a5bd57f30ab3e394aa5d549bef50bf54c449294 Mon Sep 17 00:00:00 2001
+From: Lilobast <Lilobast@users.noreply.github.com>
+Date: Mon, 16 Nov 2026 23:01:02 +0100
+Subject: [PATCH] TcpSocketTracker: skip TCP info polling on kernels without
+ tcpi_segs_in
+
+Linux < 4.2 sends a tcp_info without tcpi_segs_in/segs_out. TcpInfo rejects it,
+parseSockInfo then misreads the remaining attributes and every 20 s poll ends in
+a BufferUnderflowException logged as wtf (a dropbox report each time).
+Treat such kernels like pre-R releases: no TCP-based data stall detection,
+DNS-based detection still works.
+
+Change-Id: I94ff6532455f427ffd817e59fcee6093f5dd6068
+---
+ .../networkstack/netlink/TcpSocketTracker.java | 18 +++++++++++++++++-
+ 1 file changed, 17 insertions(+), 1 deletion(-)
+
+diff --git a/src/com/android/networkstack/netlink/TcpSocketTracker.java b/src/com/android/networkstack/netlink/TcpSocketTracker.java
+index ef33f13..472d49c 100644
+--- a/src/com/android/networkstack/netlink/TcpSocketTracker.java
++++ b/src/com/android/networkstack/netlink/TcpSocketTracker.java
+@@ -578,7 +578,23 @@ public class TcpSocketTracker {
+         public boolean isTcpInfoParsingSupported() {
+             // Request tcp info from NetworkStack directly needs extra SELinux permission added
+             // after Q release.
+-            return ShimUtils.isReleaseOrDevelopmentApiAbove(Build.VERSION_CODES.Q);
++            return ShimUtils.isReleaseOrDevelopmentApiAbove(Build.VERSION_CODES.Q)
++                    && kernelHasTcpInfoSegsIn();
++        }
++
++        /**
++         * tcp_info gained tcpi_segs_in/out in Linux 4.2. Older kernels send a shorter struct that
++         * TcpInfo cannot parse, so every poll ends in a parse failure (and a wtf report).
++         */
++        private static boolean kernelHasTcpInfoSegsIn() {
++            try {
++                final String[] v = Os.uname().release.split("[.-]");
++                final int major = Integer.parseInt(v[0]);
++                final int minor = Integer.parseInt(v[1]);
++                return major > 4 || (major == 4 && minor >= 2);
++            } catch (RuntimeException e) {
++                return true;
++            }
+         }
+ 
+         /**
+-- 
+2.25.1
+

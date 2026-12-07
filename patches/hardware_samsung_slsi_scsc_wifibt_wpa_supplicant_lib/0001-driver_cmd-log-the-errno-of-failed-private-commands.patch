@@ -1,0 +1,33 @@
+From e3bb7b0942686e54aab8b412d1af852275c96b71 Mon Sep 17 00:00:00 2001
+From: Lilobast <Lilobast@users.noreply.github.com>
+Date: Mon, 16 Nov 2026 18:27:04 +0100
+Subject: [PATCH] driver_cmd: log the errno of failed private commands
+
+---
+ driver_cmd_nl80211.c | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/driver_cmd_nl80211.c b/driver_cmd_nl80211.c
+index 8c577a5..80089b9 100644
+--- a/driver_cmd_nl80211.c
++++ b/driver_cmd_nl80211.c
+@@ -11,6 +11,7 @@
+  */
+ 
+ #include "includes.h"
++#include <errno.h>
+ #include <sys/types.h>
+ #include <fcntl.h>
+ #include <net/if.h>
+@@ -96,7 +97,7 @@ int wpa_driver_nl80211_driver_cmd(void *priv, char *cmd, char *buf,
+ 		ifr.ifr_data = &priv_cmd;
+ 
+ 		if ((ret = ioctl(drv->global->ioctl_sock, SIOCDEVPRIVATE + 2, &ifr)) < 0) {
+-			wpa_printf(MSG_ERROR, "%s: failed to issue private command: %s", __func__, cmd);
++			wpa_printf(MSG_ERROR, "%s: failed to issue private command: %s (%s)", __func__, cmd, strerror(errno));
+ 			wpa_driver_send_hang_msg(drv);
+ 		} else {
+ 			drv_errors = 0;
+-- 
+2.25.1
+

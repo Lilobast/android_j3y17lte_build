@@ -1,0 +1,38 @@
+From 249da5a3dbe4f71efc289384a5f12ba8c60d2827 Mon Sep 17 00:00:00 2001
+From: Lilobast <Lilobast@users.noreply.github.com>
+Date: Sun, 15 Nov 2026 19:28:43 +0100
+Subject: [PATCH] hwc2on1adapter: always compose SolidColor layers on the
+ client
+
+backgroundColor and handle share a union in hwc_layer_1_t. With background
+color 'supported', an opaque white SolidColor layer reaches the HWC1 HAL as
+handle 0xffffffff; Samsung's Exynos HWC validates every handle and segfaults
+(R shows white color layers e.g. on locale change).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Change-Id: I5d01c820cf72fb8b974807c14cff6689331ef982
+---
+ .../hwc2on1adapter/include/hwc2on1adapter/HWC2On1Adapter.h | 7 +++++--
+ 1 file changed, 5 insertions(+), 2 deletions(-)
+
+diff --git a/graphics/composer/2.1/utils/hwc2on1adapter/include/hwc2on1adapter/HWC2On1Adapter.h b/graphics/composer/2.1/utils/hwc2on1adapter/include/hwc2on1adapter/HWC2On1Adapter.h
+index da771dc..b91da39 100644
+--- a/graphics/composer/2.1/utils/hwc2on1adapter/include/hwc2on1adapter/HWC2On1Adapter.h
++++ b/graphics/composer/2.1/utils/hwc2on1adapter/include/hwc2on1adapter/HWC2On1Adapter.h
+@@ -572,8 +572,11 @@ private:
+             // True if a layer cannot be properly rendered by the device due
+             // to usage of SolidColor (a.k.a BackgroundColor in HWC1).
+             bool hasUnsupportedBackgroundColor() {
+-                return (mCompositionType == HWC2::Composition::SolidColor &&
+-                        !mDisplay.getDevice().supportsBackgroundColor());
++                // hwc_layer_1_t.backgroundColor shares a union with .handle: an opaque
++                // white layer becomes handle 0xffffffff, which HWC1 implementations that
++                // validate every handle (Samsung Exynos libexynosdisplay) dereference and
++                // crash on. Always compose solid colors on the client with a null handle.
++                return mCompositionType == HWC2::Composition::SolidColor;
+             }
+         private:
+             void applyCommonState(struct hwc_layer_1& hwc1Layer);
+-- 
+2.25.1
+

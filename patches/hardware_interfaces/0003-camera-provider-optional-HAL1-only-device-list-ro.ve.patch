@@ -1,0 +1,57 @@
+From cb97dbaaea157624dcb9783f51d1f7e34a417160 Mon Sep 17 00:00:00 2001
+From: Lilobast <Lilobast@users.noreply.github.com>
+Date: Wed, 25 Nov 2026 17:39:27 +0100
+Subject: [PATCH] camera provider: optional HAL1-only device list
+ (ro.vendor.camera.hal1_only)
+
+Samsung's Exynos 7570 HAL3 crashes in m_setStreamInfo on configureStreams
+(Snap QR reader, camera2 apps). Publishing only device@1.0 makes camera2
+clients use the framework legacy shim on the working HAL1.
+
+Change-Id: I69a38ffccadcc961686e475f2a33bc05948eae0c
+---
+ .../default/LegacyCameraProviderImpl_2_4.cpp  | 19 ++++++++++++++++---
+ 1 file changed, 16 insertions(+), 3 deletions(-)
+
+diff --git a/camera/provider/2.4/default/LegacyCameraProviderImpl_2_4.cpp b/camera/provider/2.4/default/LegacyCameraProviderImpl_2_4.cpp
+index 4cff1b7..59a5024 100644
+--- a/camera/provider/2.4/default/LegacyCameraProviderImpl_2_4.cpp
++++ b/camera/provider/2.4/default/LegacyCameraProviderImpl_2_4.cpp
+@@ -78,11 +78,17 @@ void LegacyCameraProviderImpl_2_4::addDeviceNames(int camera_id, CameraDeviceSta
+     // initialize mCameraDeviceNames and mOpenLegacySupported
+     mOpenLegacySupported[cameraIdStr] = false;
+     int deviceVersion = mModule->getDeviceVersion(camera_id);
++    // ro.vendor.camera.hal1_only: publish only the device@1.0 name when open_legacy works, so camera2
++    // clients go through the framework legacy shim instead of a broken vendor HAL3.
++    bool hal1Only = property_get_bool("ro.vendor.camera.hal1_only", false) &&
++            deviceVersion >= CAMERA_DEVICE_API_VERSION_3_2 && mModule->isOpenLegacyDefined();
+     auto deviceNamePair = std::make_pair(cameraIdStr,
+                                          getHidlDeviceName(cameraIdStr, deviceVersion));
+-    mCameraDeviceNames.add(deviceNamePair);
+-    if (cam_new) {
+-        mCallbacks->cameraDeviceStatusChange(deviceNamePair.second, status);
++    if (!hal1Only) {
++        mCameraDeviceNames.add(deviceNamePair);
++        if (cam_new) {
++            mCallbacks->cameraDeviceStatusChange(deviceNamePair.second, status);
++        }
+     }
+     if (deviceVersion >= CAMERA_DEVICE_API_VERSION_3_2 &&
+             mModule->isOpenLegacyDefined()) {
+@@ -104,6 +110,13 @@ void LegacyCameraProviderImpl_2_4::addDeviceNames(int camera_id, CameraDeviceSta
+             // Not a good sign but not fatal.
+             ALOGW("%s: open_legacy try failed!", __FUNCTION__);
+         }
++        if (hal1Only && !mOpenLegacySupported[cameraIdStr]) {
++            // HAL1 unusable: fall back to the HAL3 name
++            mCameraDeviceNames.add(deviceNamePair);
++            if (cam_new) {
++                mCallbacks->cameraDeviceStatusChange(deviceNamePair.second, status);
++            }
++        }
+     }
+ }
+ 
+-- 
+2.25.1
+
