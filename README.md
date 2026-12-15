@@ -1,7 +1,9 @@
 # LineageOS 18.1 for the Galaxy J3 2017 (SM-J330FN, j3y17lte)
 
 Build files for the unofficial LineageOS 18.1 (Android 11) port to the Samsung Galaxy J3 2017, Exynos 7570.
-This repo holds the local manifest, the patches to LineageOS projects and the build script. The rest is in:
+This repo holds the local manifest, the patches to LineageOS projects and the build script. Other branches:
+`lineage-24.0` (LineageOS 24.0 / Android 17 on a 4.19 kernel with Panfrost + Mesa) and `lineage-16.0` (the first
+port, Android 9). The rest is in:
 
 | Repo | Branch | What |
 |---|---|---|
