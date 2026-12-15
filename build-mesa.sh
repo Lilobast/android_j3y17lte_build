@@ -58,6 +58,7 @@ for a in "aarch64-linux-android android_arm64_armv8-a_cortex-a53 aarch64" "arm-l
   echo "INPUT(-lc++_static -lc++abi)" > "$S/usr/lib/$tri/libc++.a"
 done
 rm -rf "$S/usr/include/c++"; mkdir -p "$S/usr/include/c++"; cp -r "$C/include/c++/v1" "$S/usr/include/c++/v1"
+rm -f "$S/usr/include/c++/v1/__config_site"   # a symlink in the prebuilt headers
 cp "$C/android_libc++/ndk/aarch64/include/c++/v1/__config_site" "$S/usr/include/c++/v1/"
 
 # 4. per ABI: Meson cross file, static libdrm, Mesa
@@ -101,5 +102,7 @@ INI
   ninja -C "$W/$name/mesa-build" install >/dev/null
 done
 
-# 5. install as the device tree's prebuilts
+# 5. strip (the shipped libraries carry no symbol tables) and install as the device tree's prebuilts
+find "$W/aarch64/prefix" "$W/arm/prefix" -name "*_mesa.so" -o -name "libgallium_dri.so" | while read -r f; do
+  "$C/bin/llvm-strip" --strip-all "$f"; done
 "$TOP/device/samsung/j3y17lte/mesa/update-prebuilts.sh" meson "$W"
