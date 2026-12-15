@@ -1,0 +1,48 @@
+From 24b1d93c90eb8232a7a39092938073c784085c73 Mon Sep 17 00:00:00 2001
+From: Lilobast <Lilobast@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 12:00:00 +0100
+Subject: [PATCH] ganesh: blur at a lower resolution on request
+ (debug.j3.blur_maxsigma)
+
+The Mali-T720 is fill-rate bound: a full-resolution 2D blur with sigma 1-2 cost 28-44 ms per frame.
+maxSigma() returns debug.j3.blur_maxsigma (default 1) so larger blurs downsample first.
+---
+ src/gpu/ganesh/image/GrImageUtils.cpp | 18 ++++++++++++++++++
+ 1 file changed, 18 insertions(+)
+
+diff --git a/src/gpu/ganesh/image/GrImageUtils.cpp b/src/gpu/ganesh/image/GrImageUtils.cpp
+index a88ff15..70069af 100644
+--- a/src/gpu/ganesh/image/GrImageUtils.cpp
++++ b/src/gpu/ganesh/image/GrImageUtils.cpp
+@@ -5,6 +5,10 @@
+  * found in the LICENSE file.
+  */
+ 
++#if defined(__ANDROID__)
++#include <sys/system_properties.h>  // J3 blur
++#include <cstdlib>
++#endif
+ #include "src/gpu/ganesh/image/GrImageUtils.h"
+ 
+ #include "include/core/SkAlphaType.h"
+@@ -808,6 +812,20 @@ public:
+     }
+ 
+     // SkShaderBlurAlgorithm
++    float maxSigma() const override {  // J3 blur: blur at lower resolution (Mali-T720 is fill-rate bound)
++        static const float kSigma = [] {
++            float v = 1.f;  // J3: sigma 1-2 full-res 2D blur cost 28-44 ms per frame
++#if defined(SK_BUILD_FOR_ANDROID_FRAMEWORK) && defined(__ANDROID__)
++            char buf[92] = {0};  // PROP_VALUE_MAX
++            if (__system_property_get("debug.j3.blur_maxsigma", buf) > 0) {
++                float f = strtof(buf, nullptr);
++                if (f >= 0.5f && f <= SkShaderBlurAlgorithm::kMaxLinearSigma) v = f;
++            }
++#endif
++            return v;
++        }();
++        return kSigma;
++    }
+     sk_sp<SkDevice> makeDevice(const SkImageInfo& imageInfo) const override {
+         return fContext->priv().createDevice(skgpu::Budgeted::kYes,
+                                              imageInfo,

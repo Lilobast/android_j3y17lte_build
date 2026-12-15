@@ -1,0 +1,594 @@
+From 289942f4ee7b0e8656b85c74b2dbdf1b2041b808 Mon Sep 17 00:00:00 2001
+From: Lilobast <Lilobast@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 12:00:00 +0100
+Subject: [PATCH] renderengine/surfaceflinger: blur cache and radius step for
+ the Mali-T720
+
+- SkiaRenderEngine: cache the blurred background between frames when the layers under the
+  blurring layer did not change (frame numbers in LayerSettings); debug.renderengine.j3_blur_cache
+- an animating blur radius is rounded down to a multiple of debug.renderengine.j3_blur_step
+  (default 4 px, 1 = off) so consecutive frames reuse the cached blur
+- CompositionEngine Output: pass buffer frame numbers to RenderEngine
+---
+ .../include/renderengine/LayerSettings.h      |   3 +
+ libs/renderengine/skia/SkiaRenderEngine.cpp   | 289 +++++++++++++++++-
+ libs/renderengine/skia/SkiaRenderEngine.h     |  19 ++
+ libs/renderengine/skia/filters/BlurFilter.cpp |   7 +
+ libs/renderengine/skia/filters/BlurFilter.h   |   6 +
+ .../include/compositionengine/impl/Output.h   |   1 +
+ .../CompositionEngine/src/Output.cpp          |  52 +++-
+ services/surfaceflinger/LayerFE.cpp           |   1 +
+ 8 files changed, 364 insertions(+), 14 deletions(-)
+
+diff --git a/libs/renderengine/include/renderengine/LayerSettings.h b/libs/renderengine/include/renderengine/LayerSettings.h
+index 36b9a4c..13d484d 100644
+--- a/libs/renderengine/include/renderengine/LayerSettings.h
++++ b/libs/renderengine/include/renderengine/LayerSettings.h
+@@ -175,6 +175,9 @@ struct LayerSettings {
+     // Name associated with the layer for debugging purposes.
+     std::string name;
+ 
++    // J3 blur cache: frame number of the buffer content (0 = unknown, never cached)
++    uint64_t contentFrameNumber = 0;
++
+     // Luminance of the white point for this layer. Used for linear dimming.
+     // Individual layers will be dimmed by (whitePointNits / maxWhitePoint).
+     // If white point nits are unknown, then this layer is assumed to have the
+diff --git a/libs/renderengine/skia/SkiaRenderEngine.cpp b/libs/renderengine/skia/SkiaRenderEngine.cpp
+index c4b5c1f..6f0a5aa 100644
+--- a/libs/renderengine/skia/SkiaRenderEngine.cpp
++++ b/libs/renderengine/skia/SkiaRenderEngine.cpp
+@@ -51,6 +51,7 @@
+ #include <SkString.h>
+ #include <SkSurface.h>
+ #include <SkTileMode.h>
++#include <android-base/properties.h> // J3 blur cache
+ #include <android-base/stringprintf.h>
+ #include <android/ipcrenderbuffer/RenderBufferHelpers.h>
+ #include <common/FlagManager.h>
+@@ -965,13 +966,157 @@ void SkiaRenderEngine::drawLayersInternal(
+             ? maxLayerWhitePoint / display.targetLuminanceNits
+             : 1.f;
+ 
++    // J3 blur cache radius step (sf-blurstep.py): animating radii share one cached blur per step
++    const auto j3QuantRadius = [&](int r) -> int {
++        const int step = base::GetIntProperty("debug.renderengine.j3_blur_step", 4);
++        if (step <= 1 || !mBlurFilter || r < static_cast<int>(mBlurFilter->getMaxCrossFadeRadius())) return r;
++        const int q = (r / step) * step;
++        return q < static_cast<int>(mBlurFilter->getMaxCrossFadeRadius()) ? r : q;
++    };
++    // J3 blur cache (sf-blurcache.py). j3BlurIdx = first layer that samples behind it, when cacheable.
++    int j3BlurIdx = -1;
++    bool j3InputHit = false, j3BlurHit = false;
++    if (mBlurFilter && !mInProtectedContext && !mCapture->isCaptureRunning() &&
++        base::GetBoolProperty("debug.renderengine.j3_blur_cache", true)) {
++        for (size_t i = 0; i < layers.size(); i++) {
++            if (layerSamplesBehind(layers[i], ctModifiesAlpha)) {
++                j3BlurIdx = static_cast<int>(i);
++                break;
++            }
++        }
++        const bool anyBlur = j3BlurIdx >= 0;
++        bool ok = j3BlurIdx > 0;
++        SkRect j3Rect = SkRect::MakeEmpty();
++        if (ok) {
++            const auto& bl = layers[j3BlurIdx];
++            ok = bl.backgroundBlurRadius > 0 && bl.blurRegions.empty() && !bl.postProcessEffect;
++        }
++        if (ok) {
++            const auto& bl = layers[j3BlurIdx];
++            const int sc = dstCanvas->save();
++            initCanvas(dstCanvas, display);
++            SkMatrix m = dstCanvas->getTotalMatrix();
++            const SkRect dclip = SkRect::Make(dstCanvas->getDeviceClipBounds());
++            dstCanvas->restoreToCount(sc);
++            m.preConcat(getSkM44(bl.geometry.positionTransform).asM33());
++            const auto [jb, jclip] = getBoundsAndClip(bl.geometry.boundaries,
++                                                      bl.geometry.roundedCornersCrop,
++                                                      bl.geometry.roundedCornersRadii);
++            j3Rect = m.mapRect(jb.rect());
++            ok = jclip.isEmpty() && jb.isRect() && m.rectStaysRect() && j3Rect.contains(dclip) &&
++                    j3Rect.intersect(dclip);
++        }
++        std::vector<J3BlurKeyLayer> key;
++        for (int i = 0; ok && i < j3BlurIdx; i++) {
++            const auto& l = layers[i];
++            if (l.renderCommandBuffer || l.renderResourceCache || l.postProcessEffect ||
++                (l.source.buffer.buffer && l.contentFrameNumber == 0)) {
++                ok = false;
++                break;
++            }
++            J3BlurKeyLayer k;
++            k.settings = l;
++            k.settings.source.buffer.buffer = nullptr;
++            k.settings.source.buffer.fence = nullptr;
++            k.settings.luts = nullptr;
++            k.texture = l.source.buffer.buffer.get();
++            k.bufferId = l.source.buffer.buffer ? l.source.buffer.buffer->getId() : 0;
++            k.frameNumber = l.contentFrameNumber;
++            key.push_back(std::move(k));
++        }
++        if (ok) {
++            const float j3Scale =
++                    layers[j3BlurIdx].backgroundBlurRadius >= mBlurFilter->getMaxCrossFadeRadius()
++                    ? 0.5f
++                    : 1.0f;
++            const SkImageInfo dstInfo = j3Scale == 1.0f
++                    ? dstSurface->imageInfo()
++                    : dstSurface->imageInfo().makeWH(
++                              std::max(1, static_cast<int>(
++                                                  ceilf(dstSurface->width() * j3Scale))),
++                              std::max(1, static_cast<int>(
++                                                  ceilf(dstSurface->height() * j3Scale))));
++            j3InputHit = mJ3InputImage && mJ3InputSurface && mJ3Context == context &&
++                    mJ3Display == display && mJ3InputSurface->imageInfo() == dstInfo &&
++                    mJ3InputScale == j3Scale && mJ3Key.size() == key.size();
++            for (size_t i = 0; j3InputHit && i < key.size(); i++) {
++                j3InputHit = key[i].texture == mJ3Key[i].texture &&
++                        key[i].bufferId == mJ3Key[i].bufferId &&
++                        key[i].frameNumber == mJ3Key[i].frameNumber &&
++                        key[i].settings == mJ3Key[i].settings;
++            }
++            if (!j3InputHit && base::GetBoolProperty("debug.renderengine.j3_blur_log", false)) {
++                if (mJ3Key.size() != key.size()) {
++                    ALOGD("J3BlurMiss count %zu -> %zu", mJ3Key.size(), key.size());
++                } else {
++                    for (size_t i = 0; i < key.size(); i++) {
++                        const bool t = key[i].texture == mJ3Key[i].texture;
++                        const bool b = key[i].bufferId == mJ3Key[i].bufferId;
++                        const bool f = key[i].frameNumber == mJ3Key[i].frameNumber;
++                        const bool st = key[i].settings == mJ3Key[i].settings;
++                        if (!(t && b && f && st)) {
++                            ALOGD("J3BlurMiss [%zu] %s tex%d buf%d frame%d settings%d alpha %.3f",
++                                  i, key[i].settings.name.c_str(), t, b, f, st,
++                                  static_cast<float>(key[i].settings.alpha));
++                        }
++                    }
++                }
++            }
++            if (!j3InputHit) {
++                mJ3InputImage = nullptr;
++                mJ3BlurImage = nullptr;
++                if (!mJ3InputSurface || mJ3Context != context ||
++                    mJ3InputSurface->imageInfo() != dstInfo) {
++                    mJ3InputSurface = dstSurface->makeSurface(dstInfo);
++                }
++                ok = mJ3InputSurface != nullptr;
++                mJ3InputScale = j3Scale;
++                mJ3Key = std::move(key);
++                mJ3Context = context;
++                mJ3Display = display;
++            }
++        }
++        if (ok) {
++            const auto& bl = layers[j3BlurIdx];
++            const int j3R = j3QuantRadius(bl.backgroundBlurRadius);
++            j3BlurHit = j3InputHit && mJ3BlurImage && mJ3BlurRadius == j3R &&
++                    mJ3BlurRect == j3Rect; // zoom (backgroundBlurScale) is applied at draw time
++            if (!j3BlurHit) {
++                mJ3BlurImage = nullptr;
++                mJ3BlurRadius = j3R;
++                mJ3BlurScale = bl.backgroundBlurScale;
++                mJ3BlurRect = j3Rect;
++            }
++        } else {
++            j3BlurIdx = -1;
++            j3InputHit = false;
++            if (!anyBlur) { // nothing blurs: free the cache (~3.5 MB)
++                mJ3Key.clear();
++                mJ3InputImage = nullptr;
++                mJ3InputSurface = nullptr;
++                mJ3BlurImage = nullptr;
++                mJ3BlurSurface = nullptr;
++            }
++        }
++    }
++
+     // Find if any layers have requested blur, we'll use that info to decide when to render to an
+     // offscreen buffer and when to render to the native buffer.
+     sk_sp<SkSurface> activeSurface(dstSurface);
+     SkCanvas* canvas = dstCanvas;
+     SkiaCapture::OffscreenState offscreenCaptureState;
+     const LayerSettings* blurCompositionLayer = nullptr;
+-    if (mBlurFilter) {
++    if (j3BlurIdx >= 0 && !j3InputHit) {
++        activeSurface = mJ3InputSurface;
++        canvas = activeSurface->getCanvas();
++        canvas->restoreToCount(1); // persistent surface: drop any state left from the last fill
++        canvas->save();
++        if (mJ3InputScale != 1.0f) {
++            canvas->scale(mJ3InputScale, mJ3InputScale);
++        }
++        blurCompositionLayer = &layers[j3BlurIdx];
++    }
++    if (mBlurFilter && j3BlurIdx < 0) {
+         bool requiresCompositionLayer = false;
+         bool hasBlur = false;
+         for (const auto& layer : layers) {
+@@ -1027,7 +1172,13 @@ void SkiaRenderEngine::drawLayersInternal(
+     if (kPrintLayerSettings) {
+         logSettings(display);
+     }
++    // J3: rounded-rect split + blur tint merge (Mali-T720 fill-rate savings); off: debug.renderengine.j3_fast=0
++    const bool j3Fast = base::GetBoolProperty("debug.renderengine.j3_fast", true);
+     for (const auto& layer : layers) {
++        const int j3LayerIdx = static_cast<int>(&layer - layers.data());
++        if (j3InputHit && j3LayerIdx < j3BlurIdx) {
++            continue; // J3 blur cache: unchanged, hidden below the full-screen blur
++        }
+         SFTRACE_FORMAT("DrawLayer: %s", layer.name.c_str());
+ 
+         if (kPrintLayerSettings) {
+@@ -1045,7 +1196,11 @@ void SkiaRenderEngine::drawLayersInternal(
+             // even if the blurred image does not cover the screen (for example, during
+             // a rotation animation, or if blur regions are used), the entire screen is
+             // initialized.
+-            if (layer.blurRegions.size() || FlagManager::getInstance().restore_blur_step()) {
++            if (j3LayerIdx == j3BlurIdx) {
++                // J3 blur cache: the blur covers dst; keep the input, start dst with a clear
++                mJ3InputImage = blurInput;
++                dstCanvas->clear(SK_ColorTRANSPARENT);
++            } else if (layer.blurRegions.size() || FlagManager::getInstance().restore_blur_step()) {
+                 SkPaint paint;
+                 paint.setBlendMode(SkBlendMode::kSrc);
+                 if (CC_UNLIKELY(mCapture->isCaptureRunning())) {
+@@ -1061,10 +1216,12 @@ void SkiaRenderEngine::drawLayersInternal(
+             surfaceAutoSaveRestore.replace(canvas);
+             initCanvas(canvas, display);
+ 
+-            LOG_THREAD_STATE_AND_CRASH_IF(activeSurface->getCanvas()->getSaveCount() !=
+-                                          dstSurface->getCanvas()->getSaveCount());
+-            LOG_THREAD_STATE_AND_CRASH_IF(activeSurface->getCanvas()->getTotalMatrix() !=
+-                                          dstSurface->getCanvas()->getTotalMatrix());
++            LOG_THREAD_STATE_AND_CRASH_IF(j3LayerIdx != j3BlurIdx &&
++                                          activeSurface->getCanvas()->getSaveCount() !=
++                                                  dstSurface->getCanvas()->getSaveCount());
++            LOG_THREAD_STATE_AND_CRASH_IF(j3LayerIdx != j3BlurIdx &&
++                                          activeSurface->getCanvas()->getTotalMatrix() !=
++                                                  dstSurface->getCanvas()->getTotalMatrix());
+ 
+             // assign dstSurface to activeSurface
+             activeSurface = dstSurface;
+@@ -1086,6 +1243,7 @@ void SkiaRenderEngine::drawLayersInternal(
+         const auto [bounds, roundRectClip] =
+                 getBoundsAndClip(layer.geometry.boundaries, layer.geometry.roundedCornersCrop,
+                                  layer.geometry.roundedCornersRadii);
++        bool j3TintMerged = false;  // J3 tint
+         if (mBlurFilter && layerSamplesBehind(layer, ctModifiesAlpha)) {
+             // rect to be blurred in the coordinate space of blurInput
+             SkRect blurRect = canvas->getTotalMatrix().mapRect(bounds.rect());
+@@ -1114,6 +1272,9 @@ void SkiaRenderEngine::drawLayersInternal(
+ 
+             // TODO(b/182216890): Filter out empty layers earlier
+             if (blurRect.width() > 0 && blurRect.height() > 0) {
++                if (!blurInput && j3LayerIdx == j3BlurIdx) {
++                    blurInput = mJ3InputImage; // J3 blur cache
++                }
+                 // if multiple layers have blur, then we need to take a snapshot now because
+                 // only the lowest layer will have blurImage populated earlier
+                 if (!blurInput) {
+@@ -1143,11 +1304,66 @@ void SkiaRenderEngine::drawLayersInternal(
+                     // Result is only valid until the next call to generateTemporaryImage (for a
+                     // given BlurFilter). Safe to invalidate after all desired drawBlurRegion
+                     // invocations have been made for a particular blurred SkImage.
+-                    temporaryBlurredImage =
+-                            mBlurFilter->generateTemporaryImage(context, display,
+-                                                                layer.backgroundBlurRadius,
+-                                                                blurInput, blurRect);
++                    if (j3BlurHit && j3LayerIdx == j3BlurIdx) {
++                        SFTRACE_NAME("J3BlurCacheHit");
++                        temporaryBlurredImage = mJ3BlurImage;
++                    } else {
++                        const bool j3Layer = j3LayerIdx == j3BlurIdx;
++                        const float js = j3Layer ? mJ3InputScale : 1.0f;
++                        const SkRect genRect = js == 1.0f
++                                ? blurRect
++                                : SkRect::MakeLTRB(blurRect.fLeft * js, blurRect.fTop * js,
++                                                   blurRect.fRight * js, blurRect.fBottom * js);
++                        const int j3GenR = j3Layer ? mJ3BlurRadius : layer.backgroundBlurRadius;
++                        const uint32_t genRadius = js == 1.0f
++                                ? static_cast<uint32_t>(j3GenR)
++                                : std::max(1u, static_cast<uint32_t>(lroundf(j3GenR * js)));
++                        temporaryBlurredImage =
++                                mBlurFilter->generateTemporaryImage(context, display, genRadius,
++                                                                    blurInput, genRect);
++                        if (j3Layer && temporaryBlurredImage) {
++                            SFTRACE_NAME("J3BlurCacheFill");
++                            // same size as the filter's own output for blurRect (KawaseBlurDualFilterV2)
++                            SkIRect tb;
++                            blurRect.roundIn(&tb);
++                            const SkImageInfo info = temporaryBlurredImage->imageInfo().makeWH(
++                                    std::max(1, static_cast<int>(tb.width() / 4.0f)),
++                                    std::max(1, static_cast<int>(tb.height() / 4.0f)));
++                            if (!mJ3BlurSurface || mJ3BlurSurface->imageInfo() != info) {
++                                mJ3BlurSurface = context->createRenderTarget(info);
++                            }
++                            if (mJ3BlurSurface) {
++                                SkPaint copyPaint;
++                                copyPaint.setBlendMode(SkBlendMode::kSrc);
++                                mJ3BlurSurface->getCanvas()->drawImageRect(
++                                        temporaryBlurredImage,
++                                        SkRect::MakeWH(info.width(), info.height()),
++                                        SkSamplingOptions(SkFilterMode::kLinear), &copyPaint);
++                                mJ3BlurImage = mJ3BlurSurface->makeTemporaryImage();
++                                temporaryBlurredImage = mJ3BlurImage;
++                            }
++                        }
++                    }
+ 
++                    // J3 tint: fold a plain colour layer's own fill into its blur draw.
++                    // (not for skipContentDraw stand-ins, e.g. the J3 blur-device layer: its colour is never drawn)
++                    if (j3Fast && temporaryBlurredImage && !layer.skipContentDraw &&
++                        !layer.source.buffer.buffer &&
++                        !layer.renderCommandBuffer && layer.blurRegions.empty() &&
++                        roundRectClip.isEmpty() && bounds.isRect() && !layer.disableBlending &&
++                        layer.colorTransform == mat4() && !displayColorTransform &&
++                        !layer.stretchEffect.hasEffect() && !layer.edgeExtensionEffect.hasEffect() &&
++                        layer.shadow.length <= 0.f && layer.boxShadowSettings.boxShadows.empty() &&
++                        !layer.luts && layer.alpha > 0.f && layer.alpha <= 1.f &&
++                        !needsToneMapping(layer.sourceDataspace, display.outputDataspace) &&
++                        equalsWithinMargin(1.f, layer.whitePointNits <= 0.f
++                                ? displayDimmingRatio
++                                : (layer.whitePointNits / maxLayerWhitePoint) * displayDimmingRatio)) {
++                        const auto& col = layer.source.solidColor;
++                        mBlurFilter->setJ3Tint(SkColor4f{col.r, col.g, col.b, layer.alpha},
++                                               toSkColorSpace(layer.sourceDataspace));
++                        j3TintMerged = true;
++                    }
+                     mBlurFilter->drawBlurRegion(canvas, bounds, layer.backgroundBlurRadius,
+                                                 layer.backgroundBlurScale, 1.0f, blurRect,
+                                                 temporaryBlurredImage, blurInput);
+@@ -1362,7 +1578,7 @@ void SkiaRenderEngine::drawLayersInternal(
+                 useFakeOutputDataspaceForRuntimeEffect;
+ 
+         // quick abort from drawing the remaining portion of the layer
+-        if (layer.skipContentDraw ||
++        if (layer.skipContentDraw || j3TintMerged ||
+             (layer.alpha == 0 && !requiresLinearEffect && !layer.disableBlending &&
+              (!displayColorTransform || displayColorTransform->isAlphaUnchanged()))) {
+             continue;
+@@ -1570,7 +1786,25 @@ void SkiaRenderEngine::drawLayersInternal(
+             }
+         }
+ 
+-        if (!roundRectClip.isEmpty()) {
++        // J3 rrsplit: Ganesh evaluates the rounded-rect coverage per pixel over the whole layer, which costs
++        // ~4-5 ms per full-screen layer on Mali-T720. Only the rows holding the corners need it: draw the
++        // middle rows as a plain (rect) draw under a scissor, and the top/bottom corner rows as before.
++        SkRRect j3Round;  // the rounded shape (from bounds or from the clip); empty = no split
++        if (!layer.renderCommandBuffer && j3Fast) {
++            if (roundRectClip.isEmpty() && !bounds.isRect()) {
++                j3Round = bounds;
++            } else if (!roundRectClip.isEmpty() && bounds.isRect()) {
++                j3Round = roundRectClip;
++            }
++            if (!j3Round.isEmpty()) {
++                const float t = std::max(j3Round.radii(SkRRect::kUpperLeft_Corner).fY,
++                                         j3Round.radii(SkRRect::kUpperRight_Corner).fY);
++                const float b = std::max(j3Round.radii(SkRRect::kLowerLeft_Corner).fY,
++                                         j3Round.radii(SkRRect::kLowerRight_Corner).fY);
++                if (j3Round.rect().height() < t + b + 8.f) j3Round = SkRRect();
++            }
++        }
++        if (!roundRectClip.isEmpty() && j3Round.isEmpty()) {
+             canvas->clipRRect(roundRectClip, enableAntiAlias);
+         }
+ 
+@@ -1612,6 +1846,37 @@ void SkiaRenderEngine::drawLayersInternal(
+             if (layer.alpha != 1.0f) {
+                 canvas->restore();
+             }
++        } else if (!j3Round.isEmpty()) {
++            const SkRect rr = j3Round.rect();
++            const float t = std::max(j3Round.radii(SkRRect::kUpperLeft_Corner).fY,
++                                     j3Round.radii(SkRRect::kUpperRight_Corner).fY);
++            const float b = std::max(j3Round.radii(SkRRect::kLowerLeft_Corner).fY,
++                                     j3Round.radii(SkRRect::kLowerRight_Corner).fY);
++            const float xl = rr.left() - rr.width(), xr = rr.right() + rr.width();
++            const bool isClip = !roundRectClip.isEmpty();
++            auto drawShape = [&] {
++                if (isClip) canvas->clipRRect(roundRectClip, enableAntiAlias);
++                if (bounds.isRect()) canvas->drawRect(bounds.rect(), paint);
++                else canvas->drawRRect(bounds, paint);
++            };
++            // middle rows: the shape is a plain rect there (hard row edges shared with the bands: no seams)
++            canvas->save();
++            canvas->clipRect(SkRect::MakeLTRB(xl, rr.top() + t, xr, rr.bottom() - b), false);
++            if (isClip) {
++                SkRect m = bounds.rect();
++                if (m.intersect(rr)) canvas->drawRect(m, paint);
++            } else {
++                canvas->drawRect(rr, paint);
++            }
++            canvas->restore();
++            canvas->save();
++            canvas->clipRect(SkRect::MakeLTRB(xl, rr.top() - 1.f, xr, rr.top() + t), false);
++            drawShape();
++            canvas->restore();
++            canvas->save();
++            canvas->clipRect(SkRect::MakeLTRB(xl, rr.bottom() - b, xr, rr.bottom() + 1.f), false);
++            drawShape();
++            canvas->restore();
+         } else if (!bounds.isRect()) {
+             paint.setAntiAlias(true);
+             canvas->drawRRect(bounds, paint);
+diff --git a/libs/renderengine/skia/SkiaRenderEngine.h b/libs/renderengine/skia/SkiaRenderEngine.h
+index 25f3038..bf1a94c 100644
+--- a/libs/renderengine/skia/SkiaRenderEngine.h
++++ b/libs/renderengine/skia/SkiaRenderEngine.h
+@@ -248,6 +248,25 @@ private:
+     sp<Fence> mLastDrawFence;
+     BlurFilter* mBlurFilter = nullptr;
+ 
++    // J3 blur cache (see drawLayersInternal)
++    struct J3BlurKeyLayer {
++        LayerSettings settings; // without buffer/fence/shared resources
++        const void* texture = nullptr;
++        uint64_t bufferId = 0;
++        uint64_t frameNumber = 0;
++    };
++    std::vector<J3BlurKeyLayer> mJ3Key;
++    const void* mJ3Context = nullptr;
++    DisplaySettings mJ3Display;
++    sk_sp<SkSurface> mJ3InputSurface;
++    sk_sp<SkImage> mJ3InputImage;
++    float mJ3InputScale = 1.0f; // J3 blur cache v3: input resolution scale
++    int mJ3BlurRadius = 0;
++    float mJ3BlurScale = 1.0f;
++    SkRect mJ3BlurRect = SkRect::MakeEmpty();
++    sk_sp<SkSurface> mJ3BlurSurface;
++    sk_sp<SkImage> mJ3BlurImage;
++
+     // Object to capture commands send to Skia.
+     std::unique_ptr<SkiaCapture> mCapture;
+ 
+diff --git a/libs/renderengine/skia/filters/BlurFilter.cpp b/libs/renderengine/skia/filters/BlurFilter.cpp
+index b460e07..731b751 100644
+--- a/libs/renderengine/skia/filters/BlurFilter.cpp
++++ b/libs/renderengine/skia/filters/BlurFilter.cpp
+@@ -18,6 +18,7 @@
+ #include "BlurFilter.h"
+ #include <SkBlendMode.h>
+ #include <SkCanvas.h>
++#include <SkColorFilter.h>
+ #include <SkPaint.h>
+ #include <SkRRect.h>
+ #include <SkRuntimeEffect.h>
+@@ -122,6 +123,12 @@ void BlurFilter::drawBlurRegion(SkCanvas* canvas, const SkRRect& effectRegion,
+         paint.setShader(blurShader);
+     }
+ 
++    if (mJ3Tint.fA > 0.f) {  // J3 tint
++        paint.setColorFilter(SkColorFilters::Blend(mJ3Tint, mJ3TintCs, SkBlendMode::kSrcOver));
++    }
++    mJ3Tint = SkColor4f{0, 0, 0, 0};
++    mJ3TintCs = nullptr;
++
+     if (effectRegion.isRect()) {
+         if (blurAlpha == 1.0f) {
+             paint.setBlendMode(SkBlendMode::kSrc);
+diff --git a/libs/renderengine/skia/filters/BlurFilter.h b/libs/renderengine/skia/filters/BlurFilter.h
+index 74b83a0..e541da0 100644
+--- a/libs/renderengine/skia/filters/BlurFilter.h
++++ b/libs/renderengine/skia/filters/BlurFilter.h
+@@ -66,6 +66,10 @@ public:
+ 
+     float getMaxCrossFadeRadius() const;
+ 
++    // J3 tint: a solid colour drawn src-over on top of the blurred region in the same draw (saves the
++    // separate full-screen fill of a blur layer's own colour). Cleared after each drawBlurRegion.
++    void setJ3Tint(const SkColor4f& c, sk_sp<SkColorSpace> cs) { mJ3Tint = c; mJ3TintCs = std::move(cs); }
++
+     virtual void preallocateBuffers(SkiaGpuContext* context, ui::Size size) {}
+     virtual bool areBuffersPreallocated(const SkiaGpuContext* context, ui::Size displaySize) const {
+         return true;
+@@ -75,6 +79,8 @@ private:
+     // To avoid downscaling artifacts, we interpolate the blurred fbo with the full composited
+     // image, up to this radius.
+     const float mMaxCrossFadeRadius;
++    SkColor4f mJ3Tint = SkColor4f{0, 0, 0, 0};
++    sk_sp<SkColorSpace> mJ3TintCs;
+ 
+     // Optional blend used for crossfade only if mMaxCrossFadeRadius > 0
+     const sk_sp<SkRuntimeEffect> mMixEffect;
+diff --git a/services/surfaceflinger/CompositionEngine/include/compositionengine/impl/Output.h b/services/surfaceflinger/CompositionEngine/include/compositionengine/impl/Output.h
+index 1b7b2e0..fa24455 100644
+--- a/services/surfaceflinger/CompositionEngine/include/compositionengine/impl/Output.h
++++ b/services/surfaceflinger/CompositionEngine/include/compositionengine/impl/Output.h
+@@ -196,6 +196,7 @@ private:
+ 
+     ReleasedLayers mReleasedLayers;
+     OutputLayer* mLayerRequestingBackgroundBlur = nullptr;
++    bool mJ3BlurDevice = false; // J3 sf-blurdevice.py
+     std::unique_ptr<ClientCompositionRequestCache> mClientCompositionRequestCache;
+     std::unique_ptr<planner::Planner> mPlanner;
+     std::unique_ptr<HwcAsyncWorker> mHwComposerAsyncWorker;
+diff --git a/services/surfaceflinger/CompositionEngine/src/Output.cpp b/services/surfaceflinger/CompositionEngine/src/Output.cpp
+index 28250e0..b3e8c0d 100644
+--- a/services/surfaceflinger/CompositionEngine/src/Output.cpp
++++ b/services/surfaceflinger/CompositionEngine/src/Output.cpp
+@@ -887,6 +887,16 @@ void Output::updateCompositionState(const compositionengine::CompositionRefreshA
+ 
+     mLayerRequestingBackgroundBlur = findLayerRequestingBackgroundComposition();
+     bool forceClientComposition = mLayerRequestingBackgroundBlur != nullptr;
++    // J3 blur device (sf-blurdevice.py): the blurring layer itself may go to HWC
++    bool j3BlurDevice = false;
++    if (mLayerRequestingBackgroundBlur &&
++        base::GetBoolProperty("debug.sf.j3_blur_device", true)) {
++        const auto* bs = mLayerRequestingBackgroundBlur->getLayerFE().getCompositionState();
++        j3BlurDevice = bs && bs->backgroundBlurRadius > 0 && bs->blurRegions.empty() &&
++                !bs->isTextureSamplingBehind && bs->buffer != nullptr &&
++                bs->sidebandStream == nullptr && !bs->hasProtectedContent;
++    }
++    mJ3BlurDevice = j3BlurDevice;
+ 
+     auto* properties = getOverlaySupport();
+ 
+@@ -896,8 +906,10 @@ void Output::updateCompositionState(const compositionengine::CompositionRefreshA
+         const bool layerForceClientComposition =
+                 refreshArgs.forcedClientCompositionLayerStacks.contains(outputLayerStack);
+ 
+-        layer->updateCompositionState(refreshArgs.updatingGeometryThisFrame,
+-                                      layerForceClientComposition || forceClientComposition,
++        const bool j3BlurLayer = j3BlurDevice && mLayerRequestingBackgroundBlur == layer;
++        const bool j3Force = forceClientComposition && !j3BlurLayer;
++        layer->updateCompositionState(refreshArgs.updatingGeometryThisFrame || j3BlurLayer,
++                                      layerForceClientComposition || j3Force,
+                                       refreshArgs.internalDisplayRotationFlags,
+                                       properties ? properties->lutProperties : std::nullopt);
+ 
+@@ -1594,6 +1606,42 @@ std::vector<LayerFE::LayerSettings> Output::generateClientCompositionRequests(
+ 
+         const bool clientComposition = layer->requiresClientComposition();
+ 
++        if (mJ3BlurDevice && !clientComposition && layer == mLayerRequestingBackgroundBlur &&
++            !disableBlurForLayer && !layer->getOverrideCompositionSettings()) {
++            compositionengine::LayerFE::ClientCompositionTargetSettings
++                    j3Settings{.clip = clip,
++                               .needsFiltering = layer->needsFiltering() ||
++                                       outputState.needsFiltering,
++                               .isSecure = outputState.isSecure,
++                               .isProtected = outputState.isProtected && supportsProtectedContent,
++                               .viewport = outputState.layerStackSpace.getContent(),
++                               .dataspace = outputDataspace,
++                               .realContentIsVisible = false,
++                               .clearContent = false,
++                               .blurSetting = LayerFE::ClientCompositionTargetSettings::
++                                       BlurSetting::BackgroundBlurOnly,
++                               .whitePointNits = layerState.whitePointNits,
++                               .treat170mAsSrgb = outputState.treat170mAsSrgb};
++            if (auto j3Blur = layerFE.prepareClientComposition(j3Settings)) {
++                SFTRACE_NAME("J3BlurDeviceStandIn");
++                j3Blur->skipContentDraw = true;
++                j3Blur->source.buffer = {}; // not drawn: keep the requests cacheable
++                j3Blur->source.solidColor = half3(0.0f, 0.0f, 0.0f);
++                j3Blur->contentFrameNumber = 0;
++                j3Blur->bufferId = 0;
++                j3Blur->frameNumber = 0;
++                j3Blur->stretchEffect = {};
++                j3Blur->edgeExtensionEffect = {};
++                j3Blur->borderSettings = {};
++                j3Blur->boxShadowSettings = {};
++                j3Blur->shadow = {};
++                j3Blur->postProcessEffect = nullptr;
++                clientCompositionLayers.push_back(std::move(*j3Blur));
++            }
++            firstLayer = false;
++            continue;
++        }
++
+         // We clear the client target for non-client composed layers if
+         // requested by the HWC. We skip this if the layer is not an opaque
+         // rectangle, as by definition the layer must blend with whatever is
+diff --git a/services/surfaceflinger/LayerFE.cpp b/services/surfaceflinger/LayerFE.cpp
+index 32c3f38..12b9554 100644
+--- a/services/surfaceflinger/LayerFE.cpp
++++ b/services/surfaceflinger/LayerFE.cpp
+@@ -279,6 +279,7 @@ void LayerFE::prepareBufferStateClientComposition(
+     }
+     layerSettings.source.buffer.maxLuminanceNits = maxLuminance;
+     layerSettings.frameNumber = mSnapshot->frameNumber;
++    layerSettings.contentFrameNumber = mSnapshot->frameNumber; // J3 blur cache
+     layerSettings.bufferId = mSnapshot->externalTexture->getId();
+     layerSettings.sequence = mSnapshot->sequence;
+ 

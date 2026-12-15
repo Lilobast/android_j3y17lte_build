@@ -1,0 +1,268 @@
+From e5d3c091ec512756bb709a6348187e7ec0a46fd5 Mon Sep 17 00:00:00 2001
+From: Lilobast <Lilobast@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 12:00:00 +0100
+Subject: [PATCH] Launcher3: cheaper depth blur and all-apps scrim for the
+ Mali-T720
+
+- LauncherDepthController: skip unchanged blur radius updates; respect disable_window_blurs;
+  optional workspace-only blur (setprop log.tag.J3BlurWsOnly VERBOSE) and backdrop (J3BackdropOn)
+- ScrimView / all-apps: with an opaque drawer panel, the scrim under it is clipped away and the
+  panel drawn after it; a translucent panel is merged into one precomposited fill
+  (setprop log.tag.J3ScrimMergeOff VERBOSE to disable)
+- QuickstepTransitionManager: respect disable_window_blurs
+---
+ .../launcher3/QuickstepTransitionManager.java |  4 +-
+ .../statehandlers/LauncherDepthController.kt  | 54 +++++++++---
+ .../allapps/ActivityAllAppsContainerView.java | 28 ++++++
+ .../android/launcher3/views/ScrimView.java    | 85 ++++++++++++++++++-
+ 4 files changed, 155 insertions(+), 16 deletions(-)
+
+diff --git a/quickstep/src/com/android/launcher3/QuickstepTransitionManager.java b/quickstep/src/com/android/launcher3/QuickstepTransitionManager.java
+index 4fe7c2c..37c643f 100644
+--- a/quickstep/src/com/android/launcher3/QuickstepTransitionManager.java
++++ b/quickstep/src/com/android/launcher3/QuickstepTransitionManager.java
+@@ -1319,7 +1319,9 @@ public class QuickstepTransitionManager implements OnDeviceProfileChangeListener
+ 
+     private SurfaceControl addScrimLayer(SurfaceTransactionApplier applier,
+             AnimatedSurfaces surfaces) {
+-        if (!mIsAppLaunchBlurEnabled) {
++        if (!mIsAppLaunchBlurEnabled
++                // J3: respect disable_window_blurs
++                || !android.view.CrossWindowBlurListeners.getInstance().isCrossWindowBlurEnabled()) {
+             return null;
+         }
+ 
+diff --git a/quickstep/src/com/android/launcher3/statehandlers/LauncherDepthController.kt b/quickstep/src/com/android/launcher3/statehandlers/LauncherDepthController.kt
+index 4c543a4..6e88fde 100644
+--- a/quickstep/src/com/android/launcher3/statehandlers/LauncherDepthController.kt
++++ b/quickstep/src/com/android/launcher3/statehandlers/LauncherDepthController.kt
+@@ -31,6 +31,10 @@ class LauncherDepthController(
+     blurState: ListenableRef<Boolean>,
+ ) : DepthController<LauncherState, QuickstepLauncher>(launcher, blurState) {
+ 
++    private var mJ3LastRadius = -1
++    private var mJ3LastBackdrop: Boolean? = null
++    private var mJ3LastWsOnly = false
++
+     override fun shouldBlur(): Boolean {
+         return super.shouldBlur() && !Flags.allAppsSurface()
+     }
+@@ -53,23 +57,45 @@ class LauncherDepthController(
+         val shouldBlurWorkspace =
+             stateManager.currentStableState.shouldBlurWorkspace(launcher, targetState)
+ 
++        // J3 backdrop: see launcher-backdrop.py
++        val radius = if (shouldBlurWorkspace && mCurrentBlur > 0) mCurrentBlur else 0
++        // backdrop: opt-in, HWUI does not draw it here yet (setprop log.tag.J3BackdropOn VERBOSE)
++        val backdrop = Log.isLoggable("J3BackdropOn", Log.VERBOSE)
++        // J3: blur only the Workspace (Hotseat is soon under the drawer panel): setprop log.tag.J3BlurWsOnly VERBOSE
++        val wsOnly = Log.isLoggable("J3BlurWsOnly", Log.VERBOSE)
++        if (radius == mJ3LastRadius && backdrop == mJ3LastBackdrop && wsOnly == mJ3LastWsOnly) return shouldBlurWorkspace
++        if (Log.isLoggable(TAG, Log.DEBUG)) {
++            Log.d(
++                TAG,
++                "shouldBlurWorkspace: $shouldBlurWorkspace" +
++                    " targetState: $targetState" +
++                    " mCurrentBlur: $mCurrentBlur backdrop: $backdrop" +
++                    " scrimAlpha: ${launcher.scrimView.alpha} scrimLayer: ${launcher.scrimView.layerType}" +
++                    " dlLayer: ${launcher.dragLayer.layerType} wsLayer: ${launcher.workspace.layerType}",
++            )
++        }
+         val blurEffect =
+-            if (shouldBlurWorkspace && mCurrentBlur > 0)
++            if (radius > 0)
+                 RenderEffect.createBlurEffect(
+-                    mCurrentBlur.toFloat(),
+-                    mCurrentBlur.toFloat(),
+-                    Shader.TileMode.DECAL,
+-                ) // If blur is not desired, clear the blur effect from the depth targets.
++                    radius.toFloat(),
++                    radius.toFloat(),
++                    if (backdrop) Shader.TileMode.CLAMP else Shader.TileMode.DECAL,
++                )
+             else null
+-        Log.d(
+-            TAG,
+-            "shouldBlurWorkspace: $shouldBlurWorkspace" +
+-                " targetState: $targetState" +
+-                " currentStableState: ${stateManager.currentStableState}" +
+-                " mCurrentBlur: $mCurrentBlur" +
+-                " mLauncher.getDepthBlurTargets(): ${launcher.depthBlurTargets}",
+-        )
+-        launcher.depthBlurTargets.forEach { it.setRenderEffect(blurEffect) }
++        if (backdrop) {
++            if (mJ3LastBackdrop != true) launcher.depthBlurTargets.forEach { it.setRenderEffect(null) }
++            launcher.scrimView.setBackdropRenderEffect(blurEffect)
++            // HWUI only adds the backdrop drawable when the parent re-records its display list
++            if ((radius > 0) != (mJ3LastRadius > 0) || mJ3LastBackdrop != true) launcher.dragLayer.invalidate()
++        } else {
++            if (mJ3LastBackdrop == true) launcher.scrimView.setBackdropRenderEffect(null)
++            launcher.depthBlurTargets.forEach {
++                it.setRenderEffect(if (wsOnly && it !== launcher.workspace) null else blurEffect)
++            }
++        }
++        mJ3LastRadius = radius
++        mJ3LastBackdrop = backdrop
++        mJ3LastWsOnly = wsOnly
+         return shouldBlurWorkspace
+     }
+ }
+diff --git a/src/com/android/launcher3/allapps/ActivityAllAppsContainerView.java b/src/com/android/launcher3/allapps/ActivityAllAppsContainerView.java
+index b5d4b5d..a336ffc 100644
+--- a/src/com/android/launcher3/allapps/ActivityAllAppsContainerView.java
++++ b/src/com/android/launcher3/allapps/ActivityAllAppsContainerView.java
+@@ -1442,6 +1442,34 @@ public class ActivityAllAppsContainerView<T extends Context & ActivityContext>
+         mScrimView = scrimView;
+     }
+ 
++    // J3: opaque drawer panel (see ScrimView#draw): same geometry as drawOnScrimWithScaleAndBottomOffset(scale, 0)
++    @Override
++    public float getOpaquePanelTop(float scale, int scrimWidth, int scrimHeight) {
++        if (Color.alpha(getBackgroundColor()) != 255) {
++            return -1;
++        }
++        return getPanelCoverTop(scale, scrimWidth, scrimHeight);
++    }
++
++    @Override
++    public int getPanelColor() {
++        return getBackgroundColor();
++    }
++
++    @Override
++    public float getPanelCoverTop(float scale, int scrimWidth, int scrimHeight) {
++        final View panel = mBottomSheetBackground;
++        if (scale != 1f || panel == null || panel.getWidth() == 0 || mBottomSheetCornerRadii == null) {
++            return -1;
++        }
++        final float left = getLeft() + panel.getLeft();
++        if (left > 0 || left + panel.getWidth() < scrimWidth || panel.getBottom() < scrimHeight) {
++            return -1;
++        }
++        final float top = panel.getTop() + ((View) panel.getParent()).getTranslationY();
++        return top + Math.max(mBottomSheetCornerRadii[0], mBottomSheetCornerRadii[2]);
++    }
++
+     @Override
+     public void drawOnScrimWithScaleAndBottomOffset(
+             Canvas canvas, float scale, @Px int bottomOffsetPx) {
+diff --git a/src/com/android/launcher3/views/ScrimView.java b/src/com/android/launcher3/views/ScrimView.java
+index ea87e18..99a7673 100644
+--- a/src/com/android/launcher3/views/ScrimView.java
++++ b/src/com/android/launcher3/views/ScrimView.java
+@@ -22,6 +22,7 @@ import android.graphics.Canvas;
+ import android.graphics.Color;
+ import android.graphics.Rect;
+ import android.graphics.drawable.ColorDrawable;
++import android.graphics.drawable.Drawable;
+ import android.util.AttributeSet;
+ import android.view.View;
+ 
+@@ -47,6 +48,8 @@ public class ScrimView extends View implements Insettable {
+     private boolean mIsVisible = true;
+     private boolean mLastDispatchedOpaqueness;
+     private float mHeaderScale = 1f;
++    // J3: opaque drawer panel: the scrim under it is clipped away, the panel is drawn after the clipped scrim
++    private boolean mSkipControllerDraw;
+ 
+     public ScrimView(Context context, AttributeSet attrs) {
+         super(context, attrs);
+@@ -91,10 +94,72 @@ public class ScrimView extends View implements Insettable {
+         return mIsVisible && getAlpha() == 1 && Color.alpha(mBackgroundColor) == 255;
+     }
+ 
++    private boolean isForegroundClear() {
++        Drawable fg = getForeground();
++        return fg == null
++                || (fg instanceof ColorDrawable cd && Color.alpha(cd.getColor()) == 0);
++    }
++
++    @Override
++    public void draw(Canvas canvas) {
++        float top = -1;
++        if (mDrawingController != null && isForegroundClear()) {
++            top = mDrawingController.getOpaquePanelTop(mHeaderScale, getWidth(), getHeight());
++        }
++        if (top < 0 || top >= getHeight()) {
++            if (!drawMergedTranslucentPanel(canvas)) {
++                super.draw(canvas);
++            }
++            return;
++        }
++        int save = canvas.save();
++        canvas.clipRect(0, 0, getWidth(), top);
++        mSkipControllerDraw = true;
++        try {
++            super.draw(canvas);
++        } finally {
++            mSkipControllerDraw = false;
++            canvas.restoreToCount(save);
++        }
++        mDrawingController.drawOnScrimWithScale(canvas, mHeaderScale);
++    }
++
++    private int mJ3LastLogged;
++
++    /** J3: translucent panel: one precomposited fill below the panel's rounded top, see launcher-scrimmerge.py. */
++    private boolean drawMergedTranslucentPanel(Canvas canvas) {
++        if (mDrawingController == null || !isForegroundClear() || getAlpha() != 1f) {
++            return false;
++        }
++        final float top = mDrawingController.getPanelCoverTop(mHeaderScale, getWidth(), getHeight());
++        final int panel = mDrawingController.getPanelColor();
++        if (android.util.Log.isLoggable("J3Scrim", android.util.Log.DEBUG)) {
++            int h = java.util.Objects.hash(top, panel, mBackgroundColor);
++            if (h != mJ3LastLogged) {
++                mJ3LastLogged = h;
++                android.util.Log.d("J3Scrim", "top=" + top + " panel=" + Integer.toHexString(panel)
++                        + " scrim=" + Integer.toHexString(mBackgroundColor) + " h=" + getHeight());
++            }
++        }
++        if (top < 0 || top >= getHeight() || Color.alpha(panel) == 0
++                || android.util.Log.isLoggable("J3ScrimMergeOff", android.util.Log.VERBOSE)) {
++            return false;
++        }
++        int save = canvas.save();
++        canvas.clipRect(0, 0, getWidth(), top);
++        super.draw(canvas);
++        canvas.restoreToCount(save);
++        save = canvas.save();
++        canvas.clipRect(0, top, getWidth(), getHeight());
++        canvas.drawColor(ColorUtils.compositeColors(panel, mBackgroundColor));
++        canvas.restoreToCount(save);
++        return true;
++    }
++
+     @Override
+     protected void onDraw(Canvas canvas) {
+         super.onDraw(canvas);
+-        if (mDrawingController != null) {
++        if (mDrawingController != null && !mSkipControllerDraw) {
+             mDrawingController.drawOnScrimWithScale(canvas, mHeaderScale);
+         }
+     }
+@@ -227,6 +292,24 @@ public class ScrimView extends View implements Insettable {
+             drawOnScrimWithScaleAndBottomOffset(canvas, 1f, bottomOffsetPx);
+         }
+ 
++        /**
++         * J3: opaque drawer panel: y (scrim coordinates) below which drawOnScrimWithScale() paints an opaque panel
++         * covering the whole scrim width down to its bottom, or -1 if it does not.
++         */
++        default float getOpaquePanelTop(float scale, int scrimWidth, int scrimHeight) {
++            return -1;
++        }
++
++        /** J3: like getOpaquePanelTop() for a panel of any alpha, or -1. */
++        default float getPanelCoverTop(float scale, int scrimWidth, int scrimHeight) {
++            return -1;
++        }
++
++        /** J3: color drawOnScrimWithScale() paints the panel with. */
++        default int getPanelColor() {
++            return Color.TRANSPARENT;
++        }
++
+         /** Draw scrim view on canvas with scale and bottomOffset. */
+         void drawOnScrimWithScaleAndBottomOffset(
+                 Canvas canvas, float scale, @Px int bottomOffsetPx);

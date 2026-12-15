@@ -1,0 +1,119 @@
+From 7a461fdc9227da35d8d407aa3ac1f46bbf8b68de Mon Sep 17 00:00:00 2001
+From: Lilobast <Lilobast@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 12:00:00 +0100
+Subject: [PATCH] hwui: uniform-scale overscroll stretch, cached vector
+ drawable images
+
+- ro.hwui.uniform_scale_stretch selects the UniformScale stretch (a canvas matrix, no layer)
+  instead of the shader stretch, which is too expensive on the Mali-T720
+- VectorDrawable: immutable SkImage of the cache bitmap once per repaint, so the GPU texture is
+  cached by uniqueID instead of re-uploaded every frame
+---
+ libs/hwui/Properties.cpp          |  6 +++++-
+ libs/hwui/Properties.h            |  4 +++-
+ libs/hwui/VectorDrawable.cpp      | 10 +++++++++-
+ libs/hwui/VectorDrawable.h        |  1 +
+ libs/hwui/effects/StretchEffect.h |  4 +++-
+ 5 files changed, 21 insertions(+), 4 deletions(-)
+
+diff --git a/libs/hwui/Properties.cpp b/libs/hwui/Properties.cpp
+index 9cd7871db..184dc8b39 100644
+--- a/libs/hwui/Properties.cpp
++++ b/libs/hwui/Properties.cpp
+@@ -93,7 +93,11 @@ int Properties::timeoutMultiplier = 1;
+ 
+ bool Properties::bitmapAshmemLongName = false;
+ 
+-StretchEffectBehavior Properties::stretchEffectBehavior = StretchEffectBehavior::ShaderHWUI;
++bool Properties::forceUniformScaleStretch =
++        base::GetBoolProperty("ro.hwui.uniform_scale_stretch", false);
++StretchEffectBehavior Properties::stretchEffectBehavior =
++        Properties::forceUniformScaleStretch ? StretchEffectBehavior::UniformScale
++                                             : StretchEffectBehavior::ShaderHWUI;
+ 
+ DrawingEnabled Properties::drawingEnabled = DrawingEnabled::NotInitialized;
+ 
+diff --git a/libs/hwui/Properties.h b/libs/hwui/Properties.h
+index 88928e4fe..296fd780e 100644
+--- a/libs/hwui/Properties.h
++++ b/libs/hwui/Properties.h
+@@ -372,7 +372,8 @@ public:
+ 
+     static void setIsHighEndGfx(bool isHighEndGfx) {
+         Properties::isHighEndGfx = isHighEndGfx;
+-        stretchEffectBehavior = isHighEndGfx ?
++        /* ro.hwui.uniform_scale_stretch: cheap stretch even on high-end-gfx devices (no layer) */
++        stretchEffectBehavior = (isHighEndGfx && !forceUniformScaleStretch) ?
+             StretchEffectBehavior::ShaderHWUI :
+             StretchEffectBehavior::UniformScale;
+     }
+@@ -405,6 +406,7 @@ public:
+ 
+ private:
+     static StretchEffectBehavior stretchEffectBehavior;
++    static bool forceUniformScaleStretch;  // ro.hwui.uniform_scale_stretch
+     static ProfileType sProfileType;
+     static bool sDisableProfileBars;
+     static RenderPipelineType sRenderPipelineType;
+diff --git a/libs/hwui/VectorDrawable.cpp b/libs/hwui/VectorDrawable.cpp
+index ff498f4d9..4f506fef2 100644
+--- a/libs/hwui/VectorDrawable.cpp
++++ b/libs/hwui/VectorDrawable.cpp
+@@ -489,6 +489,7 @@ Bitmap& Tree::getBitmapUpdateIfDirty() {
+     bool redrawNeeded = allocateBitmapIfNeeded(mCache, mProperties.getScaledWidth(),
+                                                mProperties.getScaledHeight());
+     if (redrawNeeded || mCache.dirty) {
++        mCache.image = nullptr;  // J3 vdimage: pixels change
+         updateBitmapCache(*mCache.bitmap, false);
+         mCache.dirty = false;
+     }
+@@ -505,7 +506,13 @@ void Tree::draw(SkCanvas* canvas, const SkRect& bounds, const SkPaint& inPaint)
+     SkPaint paint = inPaint;
+     paint.setAlpha(mProperties.getRootAlpha() * 255);
+ 
+-    sk_sp<SkImage> cachedBitmap = getBitmapUpdateIfDirty().makeImage();
++    Bitmap& cacheBitmap = getBitmapUpdateIfDirty();
++    if (!mCache.image) {
++        SkBitmap skb;  // J3 vdimage: immutable copy once per repaint -> GPU texture cached by uniqueID
++        cacheBitmap.getSkBitmap(&skb);
++        mCache.image = SkImages::RasterFromBitmap(skb);
++    }
++    sk_sp<SkImage> cachedBitmap = mCache.image;
+ 
+     // HWUI always draws VD with bilinear filtering.
+     auto sampling = SkSamplingOptions(SkFilterMode::kLinear);
+@@ -536,6 +543,7 @@ void Tree::updateBitmapCache(Bitmap& bitmap, bool useStagingData) {
+ bool Tree::allocateBitmapIfNeeded(Cache& cache, int width, int height) {
+     if (!canReuseBitmap(cache.bitmap.get(), width, height)) {
+         SkImageInfo info = SkImageInfo::MakeN32(width, height, kPremul_SkAlphaType);
++        cache.image = nullptr;  // J3 vdimage
+         cache.bitmap = Bitmap::allocateHeapBitmap(info);
+         return true;
+     }
+diff --git a/libs/hwui/VectorDrawable.h b/libs/hwui/VectorDrawable.h
+index c92654c47..65ceaceec 100644
+--- a/libs/hwui/VectorDrawable.h
++++ b/libs/hwui/VectorDrawable.h
+@@ -659,6 +659,7 @@ private:
+     public:
+         sk_sp<Bitmap> bitmap;  // used by HWUI pipeline and software
+         bool dirty = true;
++        sk_sp<SkImage> image;  // J3: image of bitmap, valid until the next repaint/reallocation
+     };
+ 
+     bool allocateBitmapIfNeeded(Cache& cache, int width, int height);
+diff --git a/libs/hwui/effects/StretchEffect.h b/libs/hwui/effects/StretchEffect.h
+index 7eb640447..ef401d1ef 100644
+--- a/libs/hwui/effects/StretchEffect.h
++++ b/libs/hwui/effects/StretchEffect.h
+@@ -108,7 +108,9 @@ public:
+     }
+ 
+     bool requiresLayer() const {
+-        return !isEmpty();
++        // J3: UniformScale is applied as a canvas matrix, no layer needed
++        return !isEmpty() &&
++               Properties::getStretchEffectBehavior() != StretchEffectBehavior::UniformScale;
+     }
+ 
+     void clear() {

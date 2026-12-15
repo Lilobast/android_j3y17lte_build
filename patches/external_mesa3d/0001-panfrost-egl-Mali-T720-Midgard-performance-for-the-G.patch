@@ -1,0 +1,551 @@
+From 8517960e076ea92113867f87e07e62b4410680d0 Mon Sep 17 00:00:00 2001
+From: Lilobast <Lilobast@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 12:00:00 +0100
+Subject: [PATCH] panfrost/egl: Mali-T720 (Midgard) performance for the Galaxy
+ J3 2017 (j3y17lte)
+
+- egl/android: cache the image imported for each window buffer across frames instead of
+  re-importing the dma-buf every frame (dropped when the buffers are recreated)
+- panfrost bo cache: cached BOs keep their CPU mapping; cached BOs stay unevictable up to a
+  per-process cap (MESA_J3_PIN_MB, default 24) and live longer in the cache; a busy cache entry
+  no longer ends the lookup
+- panfrost resource: CPU copy of a texture's bytes ("texmirror") used to build the shadow copy
+  when a texture still read by submitted GPU work is rewritten (copy instead of waiting, up to
+  8 MB); invalidated on GPU writes and layout changes
+- panfrost resource: keep linear layouts whose 64-byte row alignment fits ("linfit")
+- meson: allow -Dmesa-clc=system without SPIRV-Tools in the cross build
+---
+ meson.build                                 |   2 +-
+ src/egl/drivers/dri2/egl_dri2.h             |   4 +
+ src/egl/drivers/dri2/platform_android.c     |  83 ++++++++++----
+ src/gallium/drivers/panfrost/pan_bo.c       |  54 ++++++++-
+ src/gallium/drivers/panfrost/pan_bo.h       |   3 +
+ src/gallium/drivers/panfrost/pan_device.h   |   3 +
+ src/gallium/drivers/panfrost/pan_job.c      |   1 +
+ src/gallium/drivers/panfrost/pan_resource.c | 119 ++++++++++++++++++--
+ src/gallium/drivers/panfrost/pan_resource.h |   6 +
+ 9 files changed, 242 insertions(+), 33 deletions(-)
+
+diff --git a/meson.build b/meson.build
+index 6283d72..8e012a0 100644
+--- a/meson.build
++++ b/meson.build
+@@ -1972,7 +1972,7 @@ else
+ endif
+ 
+ with_spirv_tools = get_option('spirv-tools') \
+-    .enable_if(with_clc, error_message : 'CLC requires SPIRV-Tools')
++    .enable_if(with_clc and get_option('mesa-clc') != 'system', error_message : 'CLC requires SPIRV-Tools')
+ 
+ dep_spirv_tools = dependency(
+   'SPIRV-Tools',
+diff --git a/src/egl/drivers/dri2/egl_dri2.h b/src/egl/drivers/dri2/egl_dri2.h
+index 4ee70df..7469d9e 100644
+--- a/src/egl/drivers/dri2/egl_dri2.h
++++ b/src/egl/drivers/dri2/egl_dri2.h
+@@ -381,6 +381,10 @@ struct dri2_egl_surface {
+    struct {
+       struct ANativeWindowBuffer *buffer;
+       int age;
++      /* J3: imported image cached across frames, plus what it was imported from */
++      struct dri_image *dri_image;
++      const void *handle;
++      int width, height, stride, format;
+    } *color_buffers, *back;
+    uint32_t gralloc_usage;
+ #endif
+diff --git a/src/egl/drivers/dri2/platform_android.c b/src/egl/drivers/dri2/platform_android.c
+index 7db9f6b..498c209 100644
+--- a/src/egl/drivers/dri2/platform_android.c
++++ b/src/egl/drivers/dri2/platform_android.c
+@@ -135,6 +135,37 @@ close_in_fence_fd(struct dri2_egl_surface *dri2_surf)
+    dri2_surf->in_fence_fd = -1;
+ }
+ 
++/* J3: image cache helpers */
++static bool
++droid_image_is_cached(struct dri2_egl_surface *dri2_surf, struct dri_image *img)
++{
++   for (int i = 0; i < dri2_surf->color_buffers_count; i++)
++      if (img && dri2_surf->color_buffers[i].dri_image == img)
++         return true;
++   return false;
++}
++
++static void
++droid_drop_cached_image(struct dri2_egl_surface *dri2_surf, int i)
++{
++   if (dri2_surf->color_buffers[i].dri_image) {
++      if (dri2_surf->dri_image_back == dri2_surf->color_buffers[i].dri_image)
++         dri2_surf->dri_image_back = NULL;
++      dri2_destroy_image(dri2_surf->color_buffers[i].dri_image);
++      dri2_surf->color_buffers[i].dri_image = NULL;
++   }
++}
++
++/* Forget the back image: destroy it only if it is not owned by the cache. */
++static void
++droid_release_back_image(struct dri2_egl_surface *dri2_surf)
++{
++   if (dri2_surf->dri_image_back &&
++       !droid_image_is_cached(dri2_surf, dri2_surf->dri_image_back))
++      dri2_destroy_image(dri2_surf->dri_image_back);
++   dri2_surf->dri_image_back = NULL;
++}
++
+ static EGLBoolean
+ droid_window_dequeue_buffer(struct dri2_egl_surface *dri2_surf)
+ {
+@@ -170,6 +201,7 @@ droid_window_dequeue_buffer(struct dri2_egl_surface *dri2_surf)
+        * the color_buffers
+        */
+       for (int i = 0; i < dri2_surf->color_buffers_count; i++) {
++         droid_drop_cached_image(dri2_surf, i);   /* J3: buffers recreated */
+          dri2_surf->color_buffers[i].buffer = NULL;
+          dri2_surf->color_buffers[i].age = 0;
+       }
+@@ -201,10 +233,7 @@ droid_window_enqueue_buffer(_EGLDisplay *disp,
+    dri2_surf->buffer = NULL;
+    dri2_surf->back = NULL;
+ 
+-   if (dri2_surf->dri_image_back) {
+-      dri2_destroy_image(dri2_surf->dri_image_back);
+-      dri2_surf->dri_image_back = NULL;
+-   }
++   droid_release_back_image(dri2_surf);   /* J3: keeps cached images */
+ 
+    return EGL_TRUE;
+ }
+@@ -399,12 +428,9 @@ droid_destroy_surface(_EGLDisplay *disp, _EGLSurface *surf)
+       ANativeWindow_release(dri2_surf->window);
+    }
+ 
+-   if (dri2_surf->dri_image_back) {
+-      _eglLog(_EGL_DEBUG, "%s : %d : destroy dri_image_back", __func__,
+-              __LINE__);
+-      dri2_destroy_image(dri2_surf->dri_image_back);
+-      dri2_surf->dri_image_back = NULL;
+-   }
++   droid_release_back_image(dri2_surf);   /* J3: destroy cached images */
++   for (int i = 0; i < dri2_surf->color_buffers_count; i++)
++      droid_drop_cached_image(dri2_surf, i);
+ 
+    if (dri2_surf->dri_image_front) {
+       _eglLog(_EGL_DEBUG, "%s : %d : destroy dri_image_front", __func__,
+@@ -507,11 +533,33 @@ get_back_bo(struct dri2_egl_surface *dri2_surf)
+          return -1;
+       }
+ 
+-      dri2_surf->dri_image_back =
+-         droid_create_image_from_native_buffer(disp, dri2_surf->buffer, NULL);
+-      if (!dri2_surf->dri_image_back) {
+-         _eglLog(_EGL_WARNING, "failed to create DRI image from FD");
+-         return -1;
++      /* J3: reuse the image imported for this buffer on an earlier frame */
++      struct ANativeWindowBuffer *nb = dri2_surf->buffer;
++      __typeof__(dri2_surf->back) cb = dri2_surf->back;
++      if (cb && cb->buffer == nb && cb->dri_image &&
++          (cb->handle != nb->handle || cb->width != nb->width ||
++           cb->height != nb->height || cb->stride != nb->stride ||
++           cb->format != nb->format)) {
++         dri2_destroy_image(cb->dri_image);
++         cb->dri_image = NULL;
++      }
++      if (cb && cb->buffer == nb && cb->dri_image) {
++         dri2_surf->dri_image_back = cb->dri_image;
++      } else {
++         dri2_surf->dri_image_back =
++            droid_create_image_from_native_buffer(disp, nb, NULL);
++         if (!dri2_surf->dri_image_back) {
++            _eglLog(_EGL_WARNING, "failed to create DRI image from FD");
++            return -1;
++         }
++         if (cb && cb->buffer == nb) {
++            cb->dri_image = dri2_surf->dri_image_back;
++            cb->handle = nb->handle;
++            cb->width = nb->width;
++            cb->height = nb->height;
++            cb->stride = nb->stride;
++            cb->format = nb->format;
++         }
+       }
+ 
+       handle_in_fence_fd(dri2_surf, dri2_surf->dri_image_back);
+@@ -933,10 +981,7 @@ droid_display_shared_buffer(struct dri_drawable *driDrawable, int fence_fd,
+       dri2_surf->buffer = NULL;
+       dri2_surf->back = NULL;
+ 
+-      if (dri2_surf->dri_image_back) {
+-         dri2_destroy_image(dri2_surf->dri_image_back);
+-         dri2_surf->dri_image_back = NULL;
+-      }
++      droid_release_back_image(dri2_surf);   /* J3: shared-buffer path */
+ 
+       dri_invalidate_drawable(dri2_surf->dri_drawable);
+       return;
+diff --git a/src/gallium/drivers/panfrost/pan_bo.c b/src/gallium/drivers/panfrost/pan_bo.c
+index 082cae1..494ee90 100644
+--- a/src/gallium/drivers/panfrost/pan_bo.c
++++ b/src/gallium/drivers/panfrost/pan_bo.c
+@@ -10,6 +10,7 @@
+ #include <xf86drm.h>
+ 
+ #include "pan_bo.h"
++#include "util/u_debug.h" /* J3 bopin */
+ #include "pan_device.h"
+ #include "pan_trace.h"
+ #include "pan_util.h"
+@@ -111,6 +112,10 @@ panfrost_bo_free(struct panfrost_bo *bo)
+    struct pan_kmod_vm *vm = bo->dev->kmod.vm;
+    uint64_t gpu_va = bo->ptr.gpu;
+ 
++   /* J3: cached BOs keep their CPU mapping until here */
++   if (bo->ptr.cpu && os_munmap((void *)(uintptr_t)bo->ptr.cpu, kmod_bo->size))
++      mesa_loge("munmap failed: %s", strerror(errno));
++
+    /* BO will be freed with the sparse array, but zero to indicate free */
+    memset(bo, 0, sizeof(*bo));
+ 
+@@ -190,6 +195,27 @@ pan_bucket(struct panfrost_device *dev, unsigned size)
+    return &dev->bo_cache.buckets[pan_bucket_index(size)];
+ }
+ 
++/* J3 bopin: per-process cap of cached-but-unevictable BO bytes, cache lifetime */
++static size_t
++j3_pin_max(void)
++{
++   static int64_t mb = -1;
++   if (mb < 0)
++      mb = debug_get_num_option("MESA_J3_PIN_MB", 24);
++   return (size_t)mb << 20;
++}
++#define J3_PIN_MAX j3_pin_max()
++#define J3_STALE_S 30
++
++static inline void
++j3_unpin(struct panfrost_device *dev, struct panfrost_bo *bo)
++{
++   if (bo->j3_pinned) {
++      dev->bo_cache.j3_pinned_bytes -= panfrost_bo_size(bo);
++      bo->j3_pinned = false;
++   }
++}
++
+ /* Tries to fetch a BO of sufficient size with the appropriate flags from the
+  * BO cache. If it succeeds, it returns that BO and removes the BO from the
+  * cache. If it fails, it returns NULL signaling the caller to allocate a new
+@@ -211,12 +237,17 @@ panfrost_bo_cache_fetch(struct panfrost_device *dev, size_t size,
+       /* If the oldest BO in the cache is busy, likely so is
+        * everything newer, so bail. */
+       if (!panfrost_bo_wait(entry, dontwait ? 0 : INT64_MAX, true))
+-         break;
++         continue; /* J3 boskip: was break */
+ 
+       /* This one works, splice it out of the cache */
+       list_del(&entry->bucket_link);
+       list_del(&entry->lru_link);
+ 
++      if (entry->j3_pinned) { /* J3 bopin */
++         j3_unpin(dev, entry);
++         bo = entry;
++         break;
++      }
+       if (!pan_kmod_bo_make_unevictable(entry->kmod_bo)) {
+          panfrost_bo_free(entry);
+          continue;
+@@ -246,11 +277,12 @@ panfrost_bo_cache_evict_stale_bos(struct panfrost_device *dev)
+        * seconds old, but we don't really care, as long as unused BOs
+        * are dropped at some point.
+        */
+-      if (time.tv_sec - entry->last_used <= 2)
++      if (time.tv_sec - entry->last_used <= J3_STALE_S) /* J3 bopin: was 2 */
+          break;
+ 
+       list_del(&entry->bucket_link);
+       list_del(&entry->lru_link);
++      j3_unpin(dev, entry);
+       panfrost_bo_free(entry);
+    }
+ }
+@@ -272,7 +304,14 @@ panfrost_bo_cache_put(struct panfrost_bo *bo)
+    struct list_head *bucket = pan_bucket(dev, MAX2(panfrost_bo_size(bo), 4096));
+    struct timespec time;
+ 
+-   pan_kmod_bo_make_evictable(bo->kmod_bo);
++   /* J3 bopin: keep it unevictable while under the cap */
++   if (dev->bo_cache.j3_pinned_bytes + panfrost_bo_size(bo) <= J3_PIN_MAX) {
++      bo->j3_pinned = true;
++      dev->bo_cache.j3_pinned_bytes += panfrost_bo_size(bo);
++   } else {
++      bo->j3_pinned = false;
++      pan_kmod_bo_make_evictable(bo->kmod_bo);
++   }
+ 
+    /* Add us to the bucket */
+    list_addtail(&bo->bucket_link, bucket);
+@@ -311,6 +350,7 @@ panfrost_bo_cache_evict_all(struct panfrost_device *dev)
+       list_for_each_entry_safe(struct panfrost_bo, entry, bucket, bucket_link) {
+          list_del(&entry->bucket_link);
+          list_del(&entry->lru_link);
++         j3_unpin(dev, entry); /* J3 bopin */
+          panfrost_bo_free(entry);
+       }
+    }
+@@ -452,8 +492,8 @@ panfrost_bo_unreference(struct panfrost_bo *bo)
+     * lock, let's make sure it's still not referenced before freeing it.
+     */
+    if (p_atomic_read(&bo->refcnt) == 0) {
+-      /* When the reference count goes to zero, we need to cleanup */
+-      panfrost_bo_munmap(bo);
++      /* J3: keep CPU mapping while the BO sits in the cache; it is unmapped
++       * in panfrost_bo_free() when the BO is really released. */
+ 
+       if (dev->debug & (PAN_DBG_TRACE | PAN_DBG_SYNC))
+          pandecode_inject_free(dev->decode_ctx, bo->ptr.gpu,
+@@ -462,8 +502,10 @@ panfrost_bo_unreference(struct panfrost_bo *bo)
+       /* Rather than freeing the BO now, we'll cache the BO for later
+        * allocations if we're allowed to.
+        */
+-      if (!panfrost_bo_cache_put(bo))
++      if (!panfrost_bo_cache_put(bo)) {
++         panfrost_bo_munmap(bo);
+          panfrost_bo_free(bo);
++      }
+    }
+    pthread_mutex_unlock(&dev->bo_map_lock);
+ }
+diff --git a/src/gallium/drivers/panfrost/pan_bo.h b/src/gallium/drivers/panfrost/pan_bo.h
+index 0372c05..580243a 100644
+--- a/src/gallium/drivers/panfrost/pan_bo.h
++++ b/src/gallium/drivers/panfrost/pan_bo.h
+@@ -72,6 +72,9 @@ struct panfrost_bo {
+     */
+    time_t last_used;
+ 
++   /* J3 bopin: cached but kept unevictable */
++   bool j3_pinned;
++
+    /* Atomic reference count */
+    int32_t refcnt;
+ 
+diff --git a/src/gallium/drivers/panfrost/pan_device.h b/src/gallium/drivers/panfrost/pan_device.h
+index a38cd3f..26ebea8 100644
+--- a/src/gallium/drivers/panfrost/pan_device.h
++++ b/src/gallium/drivers/panfrost/pan_device.h
+@@ -131,6 +131,9 @@ struct panfrost_device {
+        * Each bucket is a linked list of free panfrost_bo objects. */
+ 
+       struct list_head buckets[NR_BO_CACHE_BUCKETS];
++
++      /* J3 bopin: bytes of cached BOs kept unevictable */
++      size_t j3_pinned_bytes;
+    } bo_cache;
+ 
+    struct pan_fb_preload_cache fb_preload_cache;
+diff --git a/src/gallium/drivers/panfrost/pan_job.c b/src/gallium/drivers/panfrost/pan_job.c
+index 80fb5c2..0776332 100644
+--- a/src/gallium/drivers/panfrost/pan_job.c
++++ b/src/gallium/drivers/panfrost/pan_job.c
+@@ -378,6 +378,7 @@ panfrost_batch_write_rsrc(struct panfrost_batch *batch,
+ {
+    uint32_t access = PAN_BO_ACCESS_WRITE | panfrost_access_for_stage(stage);
+ 
++   rsrc->mirror_valid = false; /* J3 texmirror: GPU write */
+    pan_resource_update_access(batch->ctx, rsrc, true);
+ 
+    panfrost_batch_add_bo_old(batch, rsrc->bo, access);
+diff --git a/src/gallium/drivers/panfrost/pan_resource.c b/src/gallium/drivers/panfrost/pan_resource.c
+index d924c3c..dea8f1d 100644
+--- a/src/gallium/drivers/panfrost/pan_resource.c
++++ b/src/gallium/drivers/panfrost/pan_resource.c
+@@ -892,6 +892,7 @@ panfrost_resource_setup(struct pipe_screen *screen,
+                         struct panfrost_resource *pres, uint64_t modifier,
+                         enum pipe_format fmt, unsigned plane_idx)
+ {
++   pres->mirror_valid = false; /* J3 texmirror: setup */
+    ASSERTED bool valid =
+       panfrost_resource_try_setup(screen, pres, modifier, fmt, plane_idx);
+ 
+@@ -1535,6 +1536,52 @@ panfrost_can_discard(struct pipe_resource *resource, const struct pipe_box *box,
+            !(rsrc->bo->flags & PAN_BO_SHARED));
+ }
+ 
++/* J3 texmirror helpers */
++static bool
++pan_mirror_usable(struct panfrost_resource *rsrc)
++{
++   return rsrc->mirror_valid && rsrc->cpu_mirror &&
++          rsrc->mirror_modifier == rsrc->modifier &&
++          rsrc->mirror_size == panfrost_bo_size(rsrc->bo);
++}
++
++static bool
++pan_mirror_eligible(struct panfrost_resource *rsrc)
++{
++   return rsrc->base.target != PIPE_BUFFER && !rsrc->separate_stencil &&
++          !rsrc->shadow_image && panfrost_bo_size(rsrc->bo) <= (16u << 20) &&
++          (rsrc->modifier == DRM_FORMAT_MOD_LINEAR ||
++           rsrc->modifier == DRM_FORMAT_MOD_ARM_16X16_BLOCK_U_INTERLEAVED);
++}
++
++/* Shadow copy into newbo: from the mirror when usable, else from the old BO (and fill the mirror on the way). */
++static void
++pan_mirror_shadow_copy(struct panfrost_resource *rsrc, struct panfrost_bo *newbo)
++{
++   size_t size = panfrost_bo_size(rsrc->bo);
++
++   if (pan_mirror_usable(rsrc)) {
++      memcpy(newbo->ptr.cpu, rsrc->cpu_mirror, size);
++      return;
++   }
++   if (pan_mirror_eligible(rsrc)) {
++      if (rsrc->mirror_size != size) {
++         free(rsrc->cpu_mirror);
++         rsrc->cpu_mirror = malloc(size);
++         rsrc->mirror_size = rsrc->cpu_mirror ? size : 0;
++      }
++      if (rsrc->cpu_mirror) {
++         memcpy(rsrc->cpu_mirror, rsrc->bo->ptr.cpu, size);
++         rsrc->mirror_modifier = rsrc->modifier;
++         rsrc->mirror_valid = true;
++         memcpy(newbo->ptr.cpu, rsrc->cpu_mirror, size);
++         return;
++      }
++   }
++   rsrc->mirror_valid = false;
++   memcpy(newbo->ptr.cpu, rsrc->bo->ptr.cpu, size);
++}
++
+ static void *
+ panfrost_ptr_map(struct pipe_context *pctx, struct pipe_resource *resource,
+                  unsigned level,
+@@ -1637,9 +1684,24 @@ panfrost_ptr_map(struct pipe_context *pctx, struct pipe_resource *resource,
+    bool create_new_bo = usage & PIPE_MAP_DISCARD_WHOLE_RESOURCE;
+    bool copy_resource = false;
+ 
++   if (usage & PIPE_MAP_DISCARD_WHOLE_RESOURCE)
++      rsrc->mirror_valid = false; /* J3 texmirror: discard */
++
++   /* J3 busycopy: small texture still read by submitted GPU work -> copy instead of waiting */
++   const bool j3_busy_copy =
++      resource->target != PIPE_BUFFER && !rsrc->separate_stencil &&
++      !rsrc->shadow_image && !(bo->flags & PAN_BO_SHARED) &&
++      (panfrost_bo_size(bo) <= (1u << 20) ||
++       (pan_mirror_usable(rsrc) && panfrost_bo_size(bo) <= (8u << 20))) && /* J3 busycopy2 */
++      !(usage & PIPE_MAP_DISCARD_WHOLE_RESOURCE) &&
++      !(usage & PIPE_MAP_UNSYNCHRONIZED) && (usage & PIPE_MAP_WRITE) &&
++      !(resource->flags & PIPE_RESOURCE_FLAG_MAP_PERSISTENT) &&
++      !panfrost_bo_wait(bo, 0, true);
++
+    if (!(usage & PIPE_MAP_UNSYNCHRONIZED) &&
+        !(resource->flags & PIPE_RESOURCE_FLAG_MAP_PERSISTENT) &&
+-       (usage & PIPE_MAP_WRITE) && panfrost_any_batch_reads_rsrc(ctx, rsrc)) {
++       (usage & PIPE_MAP_WRITE) &&
++       (panfrost_any_batch_reads_rsrc(ctx, rsrc) || j3_busy_copy)) {
+       /* When a resource to be modified is already being used by a
+        * pending batch, it is often faster to copy the whole BO than
+        * to flush and split the frame in two.
+@@ -1688,7 +1750,9 @@ panfrost_ptr_map(struct pipe_context *pctx, struct pipe_resource *resource,
+ 
+          if (newbo) {
+             if (copy_resource) {
+-               memcpy(newbo->ptr.cpu, rsrc->bo->ptr.cpu, panfrost_bo_size(bo));
++               pan_mirror_shadow_copy(rsrc, newbo); /* J3 texmirror */
++            } else {
++               rsrc->mirror_valid = false;
+             }
+ 
+             /* Swap the pointers, dropping a reference to
+@@ -2312,6 +2376,34 @@ panfrost_ptr_unmap(struct pipe_context *pctx, struct pipe_transfer *transfer)
+     * reloads that can cascade into DATA_INVALID_FAULTs due to reading
+     * malformed AFBC/AFRC data if uninitialized */
+ 
++   if (trans->staging.rsrc && (transfer->usage & PIPE_MAP_WRITE))
++      prsrc->mirror_valid = false; /* J3 texmirror: AFBC staging */
++
++   /* J3 texmirror: direct linear writes went straight to the BO; copy the written rows */
++   if (!trans->staging.rsrc && !trans->map && (transfer->usage & PIPE_MAP_WRITE) &&
++       prsrc->base.target != PIPE_BUFFER && pan_mirror_usable(prsrc) &&
++       prsrc->modifier == DRM_FORMAT_MOD_LINEAR) {
++      unsigned lvl = transfer->level;
++      struct pipe_box bb;
++      u_box_pixels_to_blocks(&bb, &transfer->box, prsrc->image.props.format);
++      unsigned bpb = util_format_get_blocksize(prsrc->image.props.format);
++      unsigned rs = prsrc->plane.layout.slices[lvl].tiled_or_linear.row_stride_B;
++      unsigned ls = prsrc->image.props.dim == MALI_TEXTURE_DIMENSION_3D
++                       ? prsrc->plane.layout.slices[lvl].tiled_or_linear.surface_stride_B
++                       : prsrc->plane.layout.array_stride_B;
++      for (int z = 0; z < transfer->box.depth; z++) {
++         for (int y = 0; y < bb.height; y++) {
++            size_t off = prsrc->plane.layout.slices[lvl].offset_B +
++                         (size_t)(transfer->box.z + z) * ls + (size_t)(bb.y + y) * rs +
++                         (size_t)bb.x * bpb;
++            if (off + (size_t)bb.width * bpb <= prsrc->mirror_size)
++               memcpy(prsrc->cpu_mirror + off, prsrc->bo->ptr.cpu + off, (size_t)bb.width * bpb);
++            else
++               prsrc->mirror_valid = false;
++         }
++      }
++   }
++
+    if (trans->staging.rsrc) {
+       if (transfer->usage & PIPE_MAP_WRITE) {
+          if (panfrost_should_linear_convert(ctx, prsrc, transfer)) {
+@@ -2362,15 +2454,22 @@ panfrost_ptr_unmap(struct pipe_context *pctx, struct pipe_transfer *transfer)
+          if (prsrc->modifier ==
+              DRM_FORMAT_MOD_ARM_16X16_BLOCK_U_INTERLEAVED) {
+             if (panfrost_should_linear_convert(ctx, prsrc, transfer)) {
++               prsrc->mirror_valid = false; /* J3 texmirror: layout change */
+                pan_resource_afbcp_stop(prsrc);
+                panfrost_resource_setup(screen, prsrc, DRM_FORMAT_MOD_LINEAR,
+                                        prsrc->image.props.format, 0);
++            }
+ 
+-               /* converting the resource from tiled to linear and back
+-                * shouldn't increase memory usage...
+-                */
+-               assert(prsrc->plane.layout.data_size_B <= panfrost_bo_size(bo));
+-
++            if (prsrc->modifier == DRM_FORMAT_MOD_LINEAR &&
++                prsrc->plane.layout.data_size_B > panfrost_bo_size(bo)) {
++               /* J3 linfit: the linear layout (64 B row alignment) does not fit the
++                * BO sized for 16x16 tiles (small-bpp formats). Stay tiled for good. */
++               panfrost_resource_setup(screen, prsrc,
++                                       DRM_FORMAT_MOD_ARM_16X16_BLOCK_U_INTERLEAVED,
++                                       prsrc->image.props.format, 0);
++               prsrc->modifier_constant = true;
++               panfrost_store_tiled_images(trans, prsrc);
++            } else if (prsrc->modifier == DRM_FORMAT_MOD_LINEAR) {
+                util_copy_rect(
+                   bo->ptr.cpu + prsrc->plane.layout.slices[0].offset_B,
+                   prsrc->base.format,
+@@ -2379,6 +2478,12 @@ panfrost_ptr_unmap(struct pipe_context *pctx, struct pipe_transfer *transfer)
+                   transfer->stride, 0, 0);
+             } else {
+                panfrost_store_tiled_images(trans, prsrc);
++               if (pan_mirror_usable(prsrc)) { /* J3 texmirror: same tiles */
++                  uint8_t *saved = bo->ptr.cpu;
++                  bo->ptr.cpu = prsrc->cpu_mirror;
++                  panfrost_store_tiled_images(trans, prsrc);
++                  bo->ptr.cpu = saved;
++               }
+             }
+          }
+       }
+diff --git a/src/gallium/drivers/panfrost/pan_resource.h b/src/gallium/drivers/panfrost/pan_resource.h
+index 5220b5a..2bfd294 100644
+--- a/src/gallium/drivers/panfrost/pan_resource.h
++++ b/src/gallium/drivers/panfrost/pan_resource.h
+@@ -102,6 +102,12 @@ struct panfrost_resource {
+    /* Whether the resource owns the backing BO's label */
+    bool owns_label;
+ 
++   /* J3 texmirror: cached CPU copy of the BO bytes (see pan_resource.c) */
++   uint8_t *cpu_mirror;
++   size_t mirror_size;
++   uint64_t mirror_modifier;
++   bool mirror_valid;
++
+    /* AFBC-P state */
+    struct pan_afbcp *afbcp;
+ };

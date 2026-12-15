@@ -1,0 +1,289 @@
+From 0015ab432363762df6f68359f925c8c2784e3845 Mon Sep 17 00:00:00 2001
+From: Lilobast <Lilobast@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 12:00:00 +0100
+Subject: [PATCH] SystemUI: j3y17lte fixes and cheaper notification animations
+
+- No navigation bar/taskbar (gesture-less, hardware keys): forward the home/recents/search
+  disable flags to SysUiState anyway, so Setup Wizard can block the home button
+- Flashlight: catch IllegalArgumentException from the camera service too
+- NotificationStackScrollLayout: one content-height update/clamp/notify after applying all child
+  view states instead of one per child (persist.sys.j3.nssl_batch, default on)
+- physicalNotificationMovement() wrapper: the spring physics can be turned off with
+  persist.sys.j3.notif_physics=false (default on)
+- BlurChoreographer: per-frame log only when VERBOSE logging is on
+---
+ .../data/repository/FlashlightRepository.kt   |  4 +-
+ .../NavigationBarControllerImpl.java          | 24 +++++++++
+ .../systemui/statusbar/NotificationShelf.java |  2 +-
+ .../row/ActivatableNotificationView.java      |  2 +-
+ .../notification/row/ExpandableView.java      |  2 +-
+ .../stack/NotificationStackScrollLayout.java  | 52 ++++++++++++++++---
+ .../stack/StackStateAnimator.java             |  2 +-
+ .../notification/stack/ViewState.java         | 10 +++-
+ .../phone/NotificationIconContainer.java      |  2 +-
+ .../systemui/window/ui/BlurChoreographer.kt   |  2 +-
+ 10 files changed, 85 insertions(+), 17 deletions(-)
+
+diff --git a/packages/SystemUI/src/com/android/systemui/flashlight/data/repository/FlashlightRepository.kt b/packages/SystemUI/src/com/android/systemui/flashlight/data/repository/FlashlightRepository.kt
+index 14065ee43..1d3065261 100644
+--- a/packages/SystemUI/src/com/android/systemui/flashlight/data/repository/FlashlightRepository.kt
++++ b/packages/SystemUI/src/com/android/systemui/flashlight/data/repository/FlashlightRepository.kt
+@@ -411,7 +411,7 @@ constructor(
+                         cameraManager.setTorchMode(currentFlashlightInfo.cameraId, enabled)
+                     }
+                 }
+-            } catch (e: CameraAccessException) {
++            } catch (e: Exception) { // J3 torch-catch: also IllegalArgumentException
+                 e.printStackTrace()
+                 logger.w("Error trying to setEnabled to $enabled: ${e.message}")
+             }
+@@ -447,7 +447,7 @@ constructor(
+                 if (persist) {
+                     defaultEnabledLevelForUser[currentUserId] = level
+                 }
+-            } catch (e: CameraAccessException) {
++            } catch (e: Exception) { // J3 torch-catch: also IllegalArgumentException
+                 e.printStackTrace()
+                 logger.w("Error trying to setLevel to $level: ${e.message}")
+             }
+diff --git a/packages/SystemUI/src/com/android/systemui/navigationbar/NavigationBarControllerImpl.java b/packages/SystemUI/src/com/android/systemui/navigationbar/NavigationBarControllerImpl.java
+index 3cb8771cf..86038bcf5 100644
+--- a/packages/SystemUI/src/com/android/systemui/navigationbar/NavigationBarControllerImpl.java
++++ b/packages/SystemUI/src/com/android/systemui/navigationbar/NavigationBarControllerImpl.java
+@@ -19,6 +19,9 @@ package com.android.systemui.navigationbar;
+ import static com.android.systemui.navigationbar.gestural.EdgeBackGestureHandler.DEBUG_MISSING_GESTURE_TAG;
+ import static com.android.systemui.shared.recents.utilities.Utilities.isLargeScreen;
+ import static com.android.wm.shell.Flags.enableTaskbarOnPhones;
++import static com.android.systemui.shared.system.QuickStepContract.SYSUI_STATE_HOME_DISABLED;
++import static com.android.systemui.shared.system.QuickStepContract.SYSUI_STATE_OVERVIEW_DISABLED;
++import static com.android.systemui.shared.system.QuickStepContract.SYSUI_STATE_SEARCH_DISABLED;
+ 
+ import android.content.Context;
+ import android.content.pm.ActivityInfo;
+@@ -92,6 +95,7 @@ public class NavigationBarControllerImpl implements
+     private final DisplayTracker mDisplayTracker;
+     private final DisplayManager mDisplayManager;
+     private final TaskbarDelegate mTaskbarDelegate;
++    private final SysUiState mJ3SysUiState; // J3 nonav-disable
+     private final NavBarHelper mNavBarHelper;
+     private int mNavMode;
+     /**
+@@ -140,6 +144,7 @@ public class NavigationBarControllerImpl implements
+             DisplaysWithDecorationsRepositoryCompat displaysWithDecorationsRepositoryCompat,
+             @Main CoroutineDispatcher mainCoroutineDispatcher) {
+         mContext = context;
++        mJ3SysUiState = sysUiFlagsContainer; // J3 nonav-disable
+         mExecutor = mainExecutor;
+         mNavigationBarComponentFactory = navigationBarComponentFactory;
+         mSecureSettings = secureSettings;
+@@ -297,6 +302,25 @@ public class NavigationBarControllerImpl implements
+ 
+     // TODO: b/408503553 - Remove system decor callbacks once the flag is cleaned up.
+     private final CommandQueue.Callbacks mCommandQueueCallbacks = new CommandQueue.Callbacks() {
++        // J3 nonav-disable: no NavigationBar/Taskbar -> forward home/recents/search disable flags
++        @Override
++        public void disable(int displayId, int state1, int state2, boolean animate) {
++            if (mJ3SysUiState == null || mDisplayTracker == null
++                    || displayId != mDisplayTracker.getDefaultDisplayId()
++                    || mNavigationBars.get(displayId) != null
++                    || (mTaskbarDelegate != null && mTaskbarDelegate.isInitialized())) {
++                return;
++            }
++            mJ3SysUiState
++                    .setFlag(SYSUI_STATE_OVERVIEW_DISABLED,
++                            (state1 & android.app.StatusBarManager.DISABLE_RECENT) != 0)
++                    .setFlag(SYSUI_STATE_HOME_DISABLED,
++                            (state1 & android.app.StatusBarManager.DISABLE_HOME) != 0)
++                    .setFlag(SYSUI_STATE_SEARCH_DISABLED,
++                            (state1 & android.app.StatusBarManager.DISABLE_SEARCH) != 0)
++                    .commitUpdate(displayId);
++        }
++
+         @Override
+         public void onDisplayRemoved(int displayId) {
+             mDisplayDecorationListener.onDisplayRemoveSystemDecorations(displayId);
+diff --git a/packages/SystemUI/src/com/android/systemui/statusbar/NotificationShelf.java b/packages/SystemUI/src/com/android/systemui/statusbar/NotificationShelf.java
+index 8eae99b3a..17442d2fc 100644
+--- a/packages/SystemUI/src/com/android/systemui/statusbar/NotificationShelf.java
++++ b/packages/SystemUI/src/com/android/systemui/statusbar/NotificationShelf.java
+@@ -18,7 +18,7 @@ package com.android.systemui.statusbar;
+ 
+ import static com.android.keyguard.BouncerPanelExpansionCalculator.aboutToShowBouncerProgress;
+ import static com.android.systemui.Flags.notificationRowTransparency;
+-import static com.android.systemui.Flags.physicalNotificationMovement;
++import static com.android.systemui.statusbar.notification.stack.ViewState.physicalNotificationMovement; // J3 physics toggle
+ import static com.android.systemui.util.ColorUtilKt.hexColorString;
+ 
+ import android.content.Context;
+diff --git a/packages/SystemUI/src/com/android/systemui/statusbar/notification/row/ActivatableNotificationView.java b/packages/SystemUI/src/com/android/systemui/statusbar/notification/row/ActivatableNotificationView.java
+index 513611c04..62f377fe5 100644
+--- a/packages/SystemUI/src/com/android/systemui/statusbar/notification/row/ActivatableNotificationView.java
++++ b/packages/SystemUI/src/com/android/systemui/statusbar/notification/row/ActivatableNotificationView.java
+@@ -20,7 +20,7 @@ import static com.android.systemui.Flags.lockscreenBlurForNotifications;
+ import static com.android.systemui.Flags.notificationAppearNonlinear;
+ import static com.android.systemui.Flags.notificationBackgroundTintOptimization;
+ import static com.android.systemui.Flags.notificationRowTransparency;
+-import static com.android.systemui.Flags.physicalNotificationMovement;
++import static com.android.systemui.statusbar.notification.stack.ViewState.physicalNotificationMovement; // J3 physics toggle
+ import static com.android.systemui.statusbar.notification.row.ExpandableView.ClipSide.BOTTOM;
+ import static com.android.systemui.statusbar.notification.row.ExpandableView.ClipSide.TOP;
+ 
+diff --git a/packages/SystemUI/src/com/android/systemui/statusbar/notification/row/ExpandableView.java b/packages/SystemUI/src/com/android/systemui/statusbar/notification/row/ExpandableView.java
+index 48a02f20c..98442b956 100644
+--- a/packages/SystemUI/src/com/android/systemui/statusbar/notification/row/ExpandableView.java
++++ b/packages/SystemUI/src/com/android/systemui/statusbar/notification/row/ExpandableView.java
+@@ -17,7 +17,7 @@
+ package com.android.systemui.statusbar.notification.row;
+ 
+ import static com.android.systemui.Flags.notificationColorUpdateLogger;
+-import static com.android.systemui.Flags.physicalNotificationMovement;
++import static com.android.systemui.statusbar.notification.stack.ViewState.physicalNotificationMovement; // J3 physics toggle
+ 
+ import android.animation.AnimatorListenerAdapter;
+ import android.content.Context;
+diff --git a/packages/SystemUI/src/com/android/systemui/statusbar/notification/stack/NotificationStackScrollLayout.java b/packages/SystemUI/src/com/android/systemui/statusbar/notification/stack/NotificationStackScrollLayout.java
+index 8ebc4fae5..91e902f96 100644
+--- a/packages/SystemUI/src/com/android/systemui/statusbar/notification/stack/NotificationStackScrollLayout.java
++++ b/packages/SystemUI/src/com/android/systemui/statusbar/notification/stack/NotificationStackScrollLayout.java
+@@ -27,7 +27,7 @@ import static com.android.app.tracing.TrackGroupUtils.trackGroup;
+ import static com.android.internal.jank.InteractionJankMonitor.CUJ_NOTIFICATION_SHADE_SCROLL_FLING;
+ import static com.android.internal.jank.InteractionJankMonitor.CUJ_SHADE_CLEAR_ALL;
+ import static com.android.systemui.Flags.notificationDebugDrawing;
+-import static com.android.systemui.Flags.physicalNotificationMovement;
++import static com.android.systemui.statusbar.notification.stack.ViewState.physicalNotificationMovement; // J3 physics toggle
+ import static com.android.systemui.Flags.widerLandscapeNotifications;
+ import static com.android.systemui.statusbar.notification.stack.NotificationPriorityBucketKt.BUCKET_NEWS;
+ import static com.android.systemui.statusbar.notification.stack.NotificationPriorityBucketKt.BUCKET_PROMO;
+@@ -5073,10 +5073,18 @@ public class NotificationStackScrollLayout
+         if (needsAnimation) {
+             mAnimateStackYForContentHeightChange = true;
+         }
+-        updateContentHeight();
+-        updateScrollPositionOnExpandInBottom(view);
+-        clampScrollPosition();
+-        notifyHeightChangeListener(view, needsAnimation);
++        if (mJ3DeferHeight) {
++            // J3 nssl-batch: one updateContentHeight/clamp/notify after applyCurrentState's loop
++            mJ3HeightPending = true;
++            mJ3PendingView = view;
++            mJ3PendingAnim |= needsAnimation;
++            updateScrollPositionOnExpandInBottom(view);
++        } else {
++            updateContentHeight();
++            updateScrollPositionOnExpandInBottom(view);
++            clampScrollPosition();
++            notifyHeightChangeListener(view, needsAnimation);
++        }
+         ExpandableNotificationRow row = view instanceof ExpandableNotificationRow
+                 ? (ExpandableNotificationRow) view
+                 : null;
+@@ -5227,11 +5235,39 @@ public class NotificationStackScrollLayout
+         }
+     }
+ 
++    // J3 nssl-batch: see work/phase5/sysui-nssl-batch.py
++    private static final boolean J3_NSSL_BATCH =
++            android.os.SystemProperties.getBoolean("persist.sys.j3.nssl_batch", true);
++    private boolean mJ3DeferHeight;
++    private boolean mJ3HeightPending;
++    private boolean mJ3PendingAnim;
++    private ExpandableView mJ3PendingView;
++
+     private void applyCurrentState() {
+         int numChildren = getChildCount();
+-        for (int i = 0; i < numChildren; i++) {
+-            ExpandableView child = getChildAtIndex(i);
+-            child.applyViewState();
++        mJ3DeferHeight = J3_NSSL_BATCH;
++        try {
++            for (int i = 0; i < numChildren; i++) {
++                ExpandableView child = getChildAtIndex(i);
++                child.applyViewState();
++            }
++        } finally {
++            mJ3DeferHeight = false;
++            if (mJ3HeightPending) {
++                ExpandableView view = mJ3PendingView;
++                boolean anim = mJ3PendingAnim;
++                mJ3HeightPending = false;
++                mJ3PendingAnim = false;
++                mJ3PendingView = null;
++                boolean previouslyNeededAnimation = mAnimateStackYForContentHeightChange;
++                if (anim) {
++                    mAnimateStackYForContentHeightChange = true;
++                }
++                updateContentHeight();
++                clampScrollPosition();
++                notifyHeightChangeListener(view, anim);
++                mAnimateStackYForContentHeightChange = previouslyNeededAnimation;
++            }
+         }
+ 
+         if (mLocationsChangedListener != null) {
+diff --git a/packages/SystemUI/src/com/android/systemui/statusbar/notification/stack/StackStateAnimator.java b/packages/SystemUI/src/com/android/systemui/statusbar/notification/stack/StackStateAnimator.java
+index 97fecb69d..4335af5a3 100644
+--- a/packages/SystemUI/src/com/android/systemui/statusbar/notification/stack/StackStateAnimator.java
++++ b/packages/SystemUI/src/com/android/systemui/statusbar/notification/stack/StackStateAnimator.java
+@@ -16,7 +16,7 @@
+ 
+ package com.android.systemui.statusbar.notification.stack;
+ 
+-import static com.android.systemui.Flags.physicalNotificationMovement;
++import static com.android.systemui.statusbar.notification.stack.ViewState.physicalNotificationMovement; // J3 physics toggle
+ import static com.android.systemui.statusbar.notification.stack.NotificationStackScrollLayout.AnimationEvent.ANIMATION_TYPE_HEADS_UP_APPEAR;
+ import static com.android.systemui.statusbar.notification.stack.NotificationStackScrollLayout.AnimationEvent.ANIMATION_TYPE_HEADS_UP_CYCLING_IN;
+ import static com.android.systemui.statusbar.notification.stack.NotificationStackScrollLayout.AnimationEvent.ANIMATION_TYPE_HEADS_UP_CYCLING_OUT;
+diff --git a/packages/SystemUI/src/com/android/systemui/statusbar/notification/stack/ViewState.java b/packages/SystemUI/src/com/android/systemui/statusbar/notification/stack/ViewState.java
+index ccf3afe70..1c97eeced 100644
+--- a/packages/SystemUI/src/com/android/systemui/statusbar/notification/stack/ViewState.java
++++ b/packages/SystemUI/src/com/android/systemui/statusbar/notification/stack/ViewState.java
+@@ -16,7 +16,6 @@
+ 
+ package com.android.systemui.statusbar.notification.stack;
+ 
+-import static com.android.systemui.Flags.physicalNotificationMovement;
+ import static com.android.systemui.statusbar.notification.PhysicsPropertyAnimator.TAG_ANIMATOR_TRANSLATION_Y;
+ import static com.android.systemui.statusbar.notification.PhysicsPropertyAnimator.Y_TRANSLATION;
+ 
+@@ -57,6 +56,15 @@ import java.lang.reflect.Modifier;
+  * animations with {@link com.android.systemui.statusbar.notification.stack.StackStateAnimator}.
+  */
+ public class ViewState implements Dumpable {
++    // J3 physics toggle: see work/phase5/sysui-physics-toggle.py
++    private static final boolean J3_PHYSICS = com.android.systemui.Flags.physicalNotificationMovement()
++            && android.os.SystemProperties.getBoolean("persist.sys.j3.notif_physics", true);
++
++    /** J3: Flags.physicalNotificationMovement() unless persist.sys.j3.notif_physics=false. */
++    public static boolean physicalNotificationMovement() {
++        return J3_PHYSICS;
++    }
++
+ 
+     public ViewState() {
+         this(physicalNotificationMovement());
+diff --git a/packages/SystemUI/src/com/android/systemui/statusbar/phone/NotificationIconContainer.java b/packages/SystemUI/src/com/android/systemui/statusbar/phone/NotificationIconContainer.java
+index 310aa92af..af5b244b3 100644
+--- a/packages/SystemUI/src/com/android/systemui/statusbar/phone/NotificationIconContainer.java
++++ b/packages/SystemUI/src/com/android/systemui/statusbar/phone/NotificationIconContainer.java
+@@ -15,7 +15,7 @@
+  */
+ package com.android.systemui.statusbar.phone;
+ 
+-import static com.android.systemui.Flags.physicalNotificationMovement;
++import static com.android.systemui.statusbar.notification.stack.ViewState.physicalNotificationMovement; // J3 physics toggle
+ 
+ import android.content.Context;
+ import android.content.res.Configuration;
+diff --git a/packages/SystemUI/src/com/android/systemui/window/ui/BlurChoreographer.kt b/packages/SystemUI/src/com/android/systemui/window/ui/BlurChoreographer.kt
+index 03ff5345d..26f03afeb 100644
+--- a/packages/SystemUI/src/com/android/systemui/window/ui/BlurChoreographer.kt
++++ b/packages/SystemUI/src/com/android/systemui/window/ui/BlurChoreographer.kt
+@@ -107,7 +107,7 @@ class DefaultBlurChoreographer(
+         // Expectation is that we schedule only one frame callback per frame
+         if (wasUpdateScheduledForThisFrame) {
+             // Update this value so that the frame callback picks up this value when it runs
+-            if (lastScheduledBlurEffect != blurEffect) {
++            if (lastScheduledBlurEffect != blurEffect && Log.isLoggable(TAG, Log.VERBOSE)) { // J3: was Log.w per frame
+                 Log.w(TAG, "Multiple blur values emitted in the same frame")
+             }
+             lastScheduledBlurEffect = blurEffect

@@ -1,0 +1,48 @@
+From 23c8cc440d031743ddeff0a2d4282b4bfe133669 Mon Sep 17 00:00:00 2001
+From: Lilobast <Lilobast@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 12:00:00 +0100
+Subject: [PATCH] boot: j3y17lte boot image profile additions; bootanimation
+ 32-bit
+
+- boot-image-profile.txt: more framework classes compiled into the boot image
+- bootanimation built 32-bit (from the Mali-T720 blob era; harmless with Mesa, which ships both ABIs)
+---
+ boot/boot-image-profile.txt   | 14 ++++++++++++++
+ cmds/bootanimation/Android.bp |  2 ++
+ 2 files changed, 16 insertions(+)
+
+diff --git a/boot/boot-image-profile.txt b/boot/boot-image-profile.txt
+index e81fcdc7e..ff35b4e80 100644
+--- a/boot/boot-image-profile.txt
++++ b/boot/boot-image-profile.txt
+@@ -38896,3 +38896,17 @@ Lorg/ccil/cowan/tagsoup/jaxp/SAXParserImpl;
+ [[Landroid/media/ExifInterface$ExifTag;
+ [[Landroid/widget/GridLayout$Arc;
+ [[Lcom/android/internal/widget/LockPatternView$Cell;
++HSPLandroid/view/ViewRootImpl;->performTraversals(J)V
++HSPLandroid/view/ViewRootImpl;->doTraversal(J)V
++HSPLandroid/view/Choreographer;->doCallbacks(I)V
++HSPLandroid/util/FloatProperty;->set(Ljava/lang/Object;Ljava/lang/Object;)V
++HSPLandroid/view/ViewRootImpl$TraversalCallback;->onVsync(Landroid/view/Choreographer$FrameData;)V
++HSPLandroid/view/ViewRootImpl$ConsumeBatchedInputCallback;->onVsync(Landroid/view/Choreographer$FrameData;)V
++HSPLandroid/view/BatchedInputEventReceiver$BatchedInputCallback;->onVsync(Landroid/view/Choreographer$FrameData;)V
++HSPLandroid/view/BatchedInputEventReceiver;->doConsumeBatchedInput(J)V
++HSPLandroid/app/AppCompatCallbacks;->isChangeEnabledInternal(J)Z
++HSPLcom/android/internal/compat/CompatibilityRules;->isChangeEnabled(JI)Z
++HSPLandroid/view/SyncRtSurfaceTransactionApplier;->scheduleApply([Landroid/view/SyncRtSurfaceTransactionApplier$SurfaceParams;)V
++HSPLcom/android/internal/compat/AndroidBuildClassifier;->isFinalBuild()Z
++HSPLcom/android/internal/compat/AndroidBuildClassifier;->platformTargetSdk()I
++HSPLandroid/text/TextLine;->drawRun(Landroid/graphics/Canvas;IIZFIIIZI)F
+diff --git a/cmds/bootanimation/Android.bp b/cmds/bootanimation/Android.bp
+index 59816d6a8..c2bbc851d 100644
+--- a/cmds/bootanimation/Android.bp
++++ b/cmds/bootanimation/Android.bp
+@@ -51,6 +51,8 @@ cc_defaults {
+ 
+ cc_binary {
+     name: "bootanimation",
++    // J3: 32-bit, so it loads the 32-bit-only Mali-T720 GLES blob
++    compile_multilib: "32",
+     defaults: ["bootanimation_defaults"],
+ 
+     header_libs: ["jni_headers"],

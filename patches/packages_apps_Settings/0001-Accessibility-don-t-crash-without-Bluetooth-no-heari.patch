@@ -1,0 +1,31 @@
+From a840d5cfd376efddb1035652949fc7801c458c86 Mon Sep 17 00:00:00 2001
+From: Lilobast <Lilobast@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 12:00:00 +0100
+Subject: [PATCH] Accessibility: don't crash without Bluetooth (no hearing-aid
+ controller)
+
+use(AccessibilityHearingAidPreferenceController.class) returns null when FEATURE_BLUETOOTH is
+absent; check before calling setFragmentManager.
+---
+ .../settings/accessibility/AccessibilitySettings.java     | 8 ++++++--
+ 1 file changed, 6 insertions(+), 2 deletions(-)
+
+diff --git a/src/com/android/settings/accessibility/AccessibilitySettings.java b/src/com/android/settings/accessibility/AccessibilitySettings.java
+index f160020..96b070a 100644
+--- a/src/com/android/settings/accessibility/AccessibilitySettings.java
++++ b/src/com/android/settings/accessibility/AccessibilitySettings.java
+@@ -193,8 +193,12 @@ public class AccessibilitySettings extends DashboardFragment implements
+     @Override
+     public void onAttach(Context context) {
+         super.onAttach(context);
+-        use(AccessibilityHearingAidPreferenceController.class)
+-                .setFragmentManager(getFragmentManager());
++        // No hearing-aid controller without Bluetooth (FEATURE_BLUETOOTH absent): use() returns null.
++        final AccessibilityHearingAidPreferenceController hearingAid =
++                use(AccessibilityHearingAidPreferenceController.class);
++        if (hearingAid != null) {
++            hearingAid.setFragmentManager(getFragmentManager());
++        }
+     }
+ 
+     @Override

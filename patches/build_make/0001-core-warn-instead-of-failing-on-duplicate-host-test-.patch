@@ -1,0 +1,25 @@
+From c6d976ae1fe1a4189e3dbd8af7c0dd5e2bf0d421 Mon Sep 17 00:00:00 2001
+From: Lilobast <Lilobast@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 12:00:00 +0100
+Subject: [PATCH] core: warn instead of failing on duplicate host test-suite
+ copies
+
+j3y17lte (LineageOS 24.0) only: two modules install the same host test-suite file with different
+metadata; keep the first and warn, so the device build doesn't stop on test cases it never ships.
+---
+ core/definitions.mk | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/core/definitions.mk b/core/definitions.mk
+index ad70366..5840a70 100644
+--- a/core/definitions.mk
++++ b/core/definitions.mk
+@@ -725,7 +725,7 @@ $(strip $(eval _dep:=))
+ $(strip $(foreach s,$(ALL_COPIED_TARGETS.$(1).SOURCES),\
+   $(eval _dmeta:=$(ALL_TARGETS.$(s).META_LIC))\
+   $(if $(filter-out 0p,$(_dep)),\
+-      $(if $(filter-out $(_dep),$(_dmeta)),$(error cannot copy target from multiple modules: $(1) from $(_dep) and $(_dmeta))),\
++      $(if $(filter-out $(_dep),$(_dmeta)),$(if $(findstring /testcases/,$(1)),$(warning j3y17lte: host test-suite copy $(1) from $(_dep) and $(_dmeta), keeping the first),$(error cannot copy target from multiple modules: $(1) from $(_dep) and $(_dmeta)))),\
+       $(eval _dep:=$(_dmeta)))))
+ $(if $(filter 0p,$(_dep)),$(eval ALL_TARGETS.$(1).META_LIC:=0p))
+ $(strip $(if $(strip $(_dep)),,$(error cannot copy target from unknown module: $(1) from $(ALL_COPIED_TARGETS.$(1).SOURCES))))

@@ -1,0 +1,273 @@
+From f366ae1b1ff677af671de660e9fe07eba4498581 Mon Sep 17 00:00:00 2001
+From: Lilobast <Lilobast@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 12:00:00 +0100
+Subject: [PATCH] exynos: j3y17lte gralloc on the exynos DRM fbdev emulation;
+ vendor modules without a vendor image
+
+- gralloc framebuffer: map fb0 (DRM fbdev emulation) and copy the client target into it row by
+  row (no page flip); line_length is in bytes; tolerate a missing physical size
+- Android.mk: build the vendor modules on a device without a vendor partition
+  (was BOARD_USES_VENDORIMAGE)
+---
+ gralloc/Android.mk          |  4 +--
+ gralloc/framebuffer.cpp     | 57 +++++++++++++++++++++++++------------
+ gralloc/gralloc.cpp         | 10 +++++++
+ gralloc1/Android.mk         |  4 +--
+ gralloc3/Android.mk         |  2 +-
+ gralloc3/src/Android.mk     |  2 +-
+ libaudio/sthal/Android.mk   |  2 +-
+ libexynosutils/Android.mk   |  2 +-
+ libstagefrighthw/Android.mk |  2 +-
+ libv4l2/Android.mk          |  2 +-
+ 10 files changed, 59 insertions(+), 28 deletions(-)
+
+diff --git a/gralloc/Android.mk b/gralloc/Android.mk
+index 6eb06ff..d7d12ad 100644
+--- a/gralloc/Android.mk
++++ b/gralloc/Android.mk
+@@ -50,7 +50,7 @@ LOCAL_SRC_FILES := 	\
+ 	mapper.cpp
+ 
+ LOCAL_MODULE := gralloc.$(TARGET_SOC)
+-ifeq ($(BOARD_USES_VENDORIMAGE), true)
++ifeq (true, true)  # j3y17lte: vendor modules without a vendor image (was BOARD_USES_VENDORIMAGE)
+ LOCAL_PROPRIETARY_MODULE := true
+ endif
+ 
+@@ -87,7 +87,7 @@ LOCAL_C_INCLUDES := \
+ LOCAL_SRC_FILES := 	\
+ 	GrallocWrapper.cpp
+ 
+-ifeq ($(BOARD_USES_VENDORIMAGE), true)
++ifeq (true, true)  # j3y17lte: vendor modules without a vendor image (was BOARD_USES_VENDORIMAGE)
+ LOCAL_PROPRIETARY_MODULE := true
+ endif
+ LOCAL_MODULE := libGrallocWrapper
+diff --git a/gralloc/framebuffer.cpp b/gralloc/framebuffer.cpp
+index 0200515..af603b0 100644
+--- a/gralloc/framebuffer.cpp
++++ b/gralloc/framebuffer.cpp
+@@ -77,6 +77,10 @@ static int fb_setSwapInterval(struct framebuffer_device_t* dev,
+ }
+ #endif
+ 
++/* j3y17lte: fb0 (exynos DRM fbdev emulation) mapping, set by init_fb */
++static void *j3_fb_vaddr;
++static size_t j3_fb_size;
++
+ static int fb_post(struct framebuffer_device_t* dev, buffer_handle_t buffer)
+ {
+     if (private_handle_t::validate(buffer) < 0)
+@@ -97,25 +101,28 @@ static int fb_post(struct framebuffer_device_t* dev, buffer_handle_t buffer)
+         entry.callback(entry.data, hnd);
+     }
+ #else
+-    // If we can't do the page_flip, just copy the buffer to the front
+-    // FIXME: use copybit HAL instead of memcpy
+-    void* fb_vaddr;
+-    void* buffer_vaddr;
+-
+-    m->base.lock(&m->base, m->framebuffer,
+-            GRALLOC_USAGE_SW_WRITE_RARELY,
+-            0, 0, m->info.xres, m->info.yres,
+-            &fb_vaddr);
++    // j3y17lte: no page flip, copy the client target into the fbdev buffer row by row
++    // (buffer stride in pixels vs fb line length in bytes)
++    private_handle_t const* hnd = reinterpret_cast<private_handle_t const*>(buffer);
++    void* buffer_vaddr = NULL;
+ 
+-    m->base.lock(&m->base, buffer,
+-            GRALLOC_USAGE_SW_READ_RARELY,
+-            0, 0, m->info.xres, m->info.yres,
+-            &buffer_vaddr);
++    if (!j3_fb_vaddr)
++        return -ENODEV;
++    if (m->base.lock(&m->base, buffer, GRALLOC_USAGE_SW_READ_OFTEN,
++            0, 0, m->info.xres, m->info.yres, &buffer_vaddr) != 0 || !buffer_vaddr)
++        return -EINVAL;
+ 
+-    memcpy(fb_vaddr, buffer_vaddr, m->finfo.line_length * m->info.yres);
++    size_t src_pitch = (size_t)hnd->stride * 4;
++    size_t dst_pitch = m->finfo.line_length;
++    size_t row = (size_t)m->info.xres * 4;
++    if (row > src_pitch) row = src_pitch;
++    if (row > dst_pitch) row = dst_pitch;
++    const char* src = (const char*)buffer_vaddr;
++    char* dst = (char*)j3_fb_vaddr;
++    for (uint32_t y = 0; y < m->info.yres && (y + 1) * dst_pitch <= j3_fb_size; y++)
++        memcpy(dst + y * dst_pitch, src + y * src_pitch, row);
+ 
+     m->base.unlock(&m->base, buffer);
+-    m->base.unlock(&m->base, m->framebuffer);
+ #endif
+     return 0;
+ }
+@@ -165,8 +172,9 @@ int init_fb(struct private_module_t* module)
+     if (refreshRate == 0)
+         refreshRate = 60*1000;  /* 60 Hz */
+ 
+-    float xdpi = (info.xres * 25.4f) / info.width;
+-    float ydpi = (info.yres * 25.4f) / info.height;
++    /* j3y17lte: fbdev emulation may report no physical size */
++    float xdpi = ((int)info.width > 0) ? (info.xres * 25.4f) / info.width : 320.0f;
++    float ydpi = ((int)info.height > 0) ? (info.yres * 25.4f) / info.height : 320.0f;
+     float fps  = refreshRate / 1000.0f;
+ 
+     ALOGI("using (id=%s)\n"
+@@ -180,7 +188,17 @@ int init_fb(struct private_module_t* module)
+ 
+     module->xres = info.xres;
+     module->yres = info.yres;
+-    module->line_length = info.xres;
++    module->line_length = finfo.line_length;	/* j3y17lte: bytes, not pixels */
++
++    /* j3y17lte: map fb0 for fb_post (scanned out by the DRM fbdev emulation) */
++    j3_fb_size = finfo.line_length * info.yres;
++    j3_fb_vaddr = mmap(0, j3_fb_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
++    if (j3_fb_vaddr == MAP_FAILED) {
++        ALOGE("j3: cannot map fb0 (%s)", strerror(errno));
++        j3_fb_vaddr = NULL;
++    } else {
++        memset(j3_fb_vaddr, 0, j3_fb_size);
++    }
+     module->xdpi = xdpi;
+     module->ydpi = ydpi;
+     module->fps = fps;
+@@ -258,6 +276,9 @@ int fb_device_open(hw_module_t const* module, const char* name,
+ #endif
+     pthread_mutex_init(&m->queue_lock, NULL);
+ 
++    /* j3y17lte: DRM fbdev XRGB8888 is BGRX in memory */
++    if (bits_per_pixel == 32 && m->info.red.offset == 16)
++        format = HAL_PIXEL_FORMAT_BGRA_8888;
+     int stride = m->line_length / (bits_per_pixel >> 3);
+     const_cast<uint32_t&>(dev->flags) = 0;
+     const_cast<uint32_t&>(dev->width) = m->xres;
+diff --git a/gralloc/gralloc.cpp b/gralloc/gralloc.cpp
+index 8f8106e..1d90f20 100644
+--- a/gralloc/gralloc.cpp
++++ b/gralloc/gralloc.cpp
+@@ -132,6 +132,10 @@ struct private_module_t HAL_MODULE_INFO_SYM = {
+ static unsigned int _select_heap(int usage)
+ {
+     unsigned int heap_mask;
++
++    /* J3: DECON scanout needs contiguous memory (no IOMMU): HW_FB buffers from the ION CMA heap (vframe_heap) */
++    if ((usage & (GRALLOC_USAGE_HW_FB | GRALLOC_USAGE_HW_COMPOSER)) && !(usage & GRALLOC_USAGE_PROTECTED))
++        return EXYNOS_ION_HEAP_VIDEO_FRAME_MASK;
+ #ifdef USES_EXYNOS_COMMON_GRALLOC
+     if (usage & GRALLOC_USAGE_PROTECTED) {
+         if (usage & GRALLOC_USAGE_PRIVATE_NONSECURE && !(usage & GRALLOC_USAGE_PHYSICALLY_LINEAR))
+@@ -249,6 +253,12 @@ static int gralloc_alloc_rgb(int ionfd, int w, int h, int format, int usage,
+     }
+ 
+     fd = exynos_ion_alloc(ionfd, size, heap_mask, ion_flags);
++    if (fd < 0 && heap_mask == EXYNOS_ION_HEAP_VIDEO_FRAME_MASK) {
++        /* J3: CMA heap missing or full: system heap (GPU composition still works, no direct scanout) */
++        ALOGW("vframe_heap allocation of %zu bytes failed, using the system heap", size);
++        heap_mask = ION_HEAP_SYSTEM_MASK;
++        fd = exynos_ion_alloc(ionfd, size, heap_mask, ion_flags);
++    }
+     if (fd < 0)
+     {
+         ALOGE("failed to get fd from exynos_ion_alloc, %s, %d\n", __func__, __LINE__);
+diff --git a/gralloc1/Android.mk b/gralloc1/Android.mk
+index 1563983..4249aad 100644
+--- a/gralloc1/Android.mk
++++ b/gralloc1/Android.mk
+@@ -40,7 +40,7 @@ LOCAL_SRC_FILES := 	\
+ 	mali_gralloc_reference.cpp
+ 
+ LOCAL_MODULE := gralloc.$(TARGET_SOC)
+-ifeq ($(BOARD_USES_VENDORIMAGE), true)
++ifeq (true, true)  # j3y17lte: vendor modules without a vendor image (was BOARD_USES_VENDORIMAGE)
+ LOCAL_PROPRIETARY_MODULE := true
+ endif
+ 
+@@ -94,7 +94,7 @@ LOCAL_C_INCLUDES := \
+ LOCAL_SRC_FILES := 	\
+ 	GrallocWrapper.cpp
+ 
+-ifeq ($(BOARD_USES_VENDORIMAGE), true)
++ifeq (true, true)  # j3y17lte: vendor modules without a vendor image (was BOARD_USES_VENDORIMAGE)
+ LOCAL_PROPRIETARY_MODULE := true
+ endif
+ LOCAL_MODULE := libGrallocWrapper
+diff --git a/gralloc3/Android.mk b/gralloc3/Android.mk
+index cb2d200..6659521 100644
+--- a/gralloc3/Android.mk
++++ b/gralloc3/Android.mk
+@@ -69,7 +69,7 @@ LOCAL_C_INCLUDES := \
+ LOCAL_SRC_FILES := 	\
+ 	GrallocWrapper.cpp
+ 
+-ifeq ($(BOARD_USES_VENDORIMAGE), true)
++ifeq (true, true)  # j3y17lte: vendor modules without a vendor image (was BOARD_USES_VENDORIMAGE)
+ LOCAL_PROPRIETARY_MODULE := true
+ endif
+ LOCAL_MODULE := libGrallocWrapper
+diff --git a/gralloc3/src/Android.mk b/gralloc3/src/Android.mk
+index a5b8c0f..605d4bc 100644
+--- a/gralloc3/src/Android.mk
++++ b/gralloc3/src/Android.mk
+@@ -304,7 +304,7 @@ include $(BUILD_SHARED_LIBRARY)
+ #LOCAL_SRC_FILES := 	\
+ #	GrallocWrapper.cpp
+ #
+-#ifeq ($(BOARD_USES_VENDORIMAGE), true)
++#ifeq (true, true)  # j3y17lte: vendor modules without a vendor image (was BOARD_USES_VENDORIMAGE)
+ #LOCAL_PROPRIETARY_MODULE := true
+ #endif
+ #LOCAL_MODULE := libGrallocWrapper
+diff --git a/libaudio/sthal/Android.mk b/libaudio/sthal/Android.mk
+index 8ca09c2..ac2abd5 100644
+--- a/libaudio/sthal/Android.mk
++++ b/libaudio/sthal/Android.mk
+@@ -41,7 +41,7 @@ endif
+ 
+ LOCAL_MODULE := sound_trigger.primary.$(TARGET_SOC)
+ 
+-ifeq ($(BOARD_USES_VENDORIMAGE), true)
++ifeq (true, true)  # j3y17lte: vendor modules without a vendor image (was BOARD_USES_VENDORIMAGE)
+ LOCAL_PROPRIETARY_MODULE := true
+ endif
+ LOCAL_MODULE_RELATIVE_PATH := hw
+diff --git a/libexynosutils/Android.mk b/libexynosutils/Android.mk
+index 7eb41c3..f010649 100644
+--- a/libexynosutils/Android.mk
++++ b/libexynosutils/Android.mk
+@@ -36,7 +36,7 @@ LOCAL_SRC_FILES += exynos_format_v4l2.c
+ LOCAL_C_INCLUDES += \
+ 	$(LOCAL_PATH)/../include
+ 
+-ifeq ($(BOARD_USES_VENDORIMAGE), true)
++ifeq (true, true)  # j3y17lte: vendor modules without a vendor image (was BOARD_USES_VENDORIMAGE)
+ LOCAL_PROPRIETARY_MODULE := true
+ endif
+ 
+diff --git a/libstagefrighthw/Android.mk b/libstagefrighthw/Android.mk
+index a8a93bb..df577be 100644
+--- a/libstagefrighthw/Android.mk
++++ b/libstagefrighthw/Android.mk
+@@ -35,7 +35,7 @@ LOCAL_SHARED_LIBRARIES :=    \
+         liblog
+ 
+ LOCAL_MODULE := libstagefrighthw
+-ifeq ($(BOARD_USES_VENDORIMAGE), true)
++ifeq (true, true)  # j3y17lte: vendor modules without a vendor image (was BOARD_USES_VENDORIMAGE)
+ LOCAL_PROPRIETARY_MODULE := true
+ endif
+ 
+diff --git a/libv4l2/Android.mk b/libv4l2/Android.mk
+index 0fffc4c..78789af 100644
+--- a/libv4l2/Android.mk
++++ b/libv4l2/Android.mk
+@@ -35,7 +35,7 @@ LOCAL_MODULE_TAGS := optional
+ LOCAL_PROPRIETARY_MODULE := true
+ LOCAL_CFLAGS += -Wno-unused-parameter -Wno-unused-function
+ 
+-ifeq ($(BOARD_USES_VENDORIMAGE), true)
++ifeq (true, true)  # j3y17lte: vendor modules without a vendor image (was BOARD_USES_VENDORIMAGE)
+ LOCAL_PROPRIETARY_MODULE := true
+ endif
+ 

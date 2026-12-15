@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- LineageOS 24.0 (Android 17) for the Samsung Galaxy J3 2017 (SM-J330FN, j3y17lte, Exynos 7570).
+     Copy to .repo/local_manifests/ of a LineageOS 24.0 tree, then repo sync.
+     vendor/samsung/j3y17lte isn't published (Samsung's files): extract-stock-files.sh makes it from the stock firmware.
+     The kernel is built outside Soong (build-kernel.sh) into device/samsung/j3y17lte-kernel/. -->
+<manifest>
+  <remote name="lilobast" fetch="https://github.com/Lilobast" />
+
+  <project name="android_device_samsung_j3y17lte" path="device/samsung/j3y17lte" remote="lilobast" revision="lineage-24.0" />
+  <project name="android_kernel_samsung_exynos7570" path="kernel/samsung/exynos7570" remote="lilobast" revision="lineage-24.0" clone-depth="1" />
+
+  <project name="LineageOS/android_hardware_samsung" path="hardware/samsung" remote="github" revision="lineage-24.0" />
+  <!-- Exynos OSS HALs (gralloc0, libion_exynos, kernel headers), maintained for the Exynos 7870 -->
+  <project name="samsungexynos7870/android_hardware_samsung_slsi-linaro_config" path="hardware/samsung_slsi-linaro/config" remote="github" revision="lineage-24.0" />
+  <project name="samsungexynos7870/android_hardware_samsung_slsi-linaro_exynos" path="hardware/samsung_slsi-linaro/exynos" remote="github" revision="lineage-24.0" />
+  <project name="samsungexynos7870/android_hardware_samsung_slsi-linaro_graphics" path="hardware/samsung_slsi-linaro/graphics" remote="github" revision="lineage-24.0" />
+</manifest>

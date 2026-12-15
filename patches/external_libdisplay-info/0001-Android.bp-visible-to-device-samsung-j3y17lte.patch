@@ -1,0 +1,22 @@
+From 1ba39298946a921568ef816ec1b8a03df7c56f7a Mon Sep 17 00:00:00 2001
+From: Lilobast <Lilobast@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 12:00:00 +0100
+Subject: [PATCH] Android.bp: visible to device/samsung/j3y17lte
+
+drm_hwcomposer in the j3y17lte device tree (hwc/) links libdisplay-info.
+---
+ Android.bp | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/Android.bp b/Android.bp
+index 17caed6..47cdcda 100644
+--- a/Android.bp
++++ b/Android.bp
+@@ -52,6 +52,7 @@ cc_library_static {
+     visibility: [
+         ":__subpackages__",
+         "//external/drm_hwcomposer:__subpackages__",
++        "//device/samsung/j3y17lte:__subpackages__",
+         "//device/amlogic/yukawa/hal/gralloc",
+         "//device/linaro:__subpackages__",
+         "//vendor:__subpackages__",

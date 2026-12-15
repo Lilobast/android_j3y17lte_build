@@ -1,0 +1,109 @@
+From f9ff4806bfd880b98fda25cc62c049482db429ad Mon Sep 17 00:00:00 2001
+From: Lilobast <Lilobast@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 12:00:00 +0100
+Subject: [PATCH] graphics: build vendor modules without a vendor image
+ (j3y17lte)
+
+The Galaxy J3 2017 has no vendor partition (/system/vendor): build these modules anyway
+(was BOARD_USES_VENDORIMAGE).
+---
+ base/giantmscl/Android.mk  | 2 +-
+ base/libacryl/Android.mk   | 2 +-
+ base/libgscaler/Android.mk | 2 +-
+ base/libhwc1/Android.mk    | 2 +-
+ base/libhwjpeg/Android.mk  | 2 +-
+ base/libmpp/Android.mk     | 2 +-
+ base/libscaler/Android.mk  | 2 +-
+ 7 files changed, 7 insertions(+), 7 deletions(-)
+
+diff --git a/base/giantmscl/Android.mk b/base/giantmscl/Android.mk
+index 3b194b0..363d76c 100644
+--- a/base/giantmscl/Android.mk
++++ b/base/giantmscl/Android.mk
+@@ -33,7 +33,7 @@ LOCAL_SRC_FILES := giant_mscl.cpp giant_mscl_impl.cpp buffer.cpp debug.cpp
+ LOCAL_MODULE_TAGS := optional
+ LOCAL_MODULE := libgiantmscl
+ 
+-ifeq ($(BOARD_USES_VENDORIMAGE), true)
++ifeq (true, true)  # j3y17lte: vendor modules without a vendor image (was BOARD_USES_VENDORIMAGE)
+ LOCAL_PROPRIETARY_MODULE := true
+ endif
+ 
+diff --git a/base/libacryl/Android.mk b/base/libacryl/Android.mk
+index b8d3334..96426aa 100644
+--- a/base/libacryl/Android.mk
++++ b/base/libacryl/Android.mk
+@@ -56,7 +56,7 @@ LOCAL_SRC_FILES += acrylic_performance.cpp acrylic_device.cpp
+ 
+ LOCAL_MODULE_TAGS := optional
+ LOCAL_MODULE := libacryl
+-ifeq ($(BOARD_USES_VENDORIMAGE), true)
++ifeq (true, true)  # j3y17lte: vendor modules without a vendor image (was BOARD_USES_VENDORIMAGE)
+ LOCAL_PROPRIETARY_MODULE := true
+ endif
+ 
+diff --git a/base/libgscaler/Android.mk b/base/libgscaler/Android.mk
+index b317913..711354f 100644
+--- a/base/libgscaler/Android.mk
++++ b/base/libgscaler/Android.mk
+@@ -35,7 +35,7 @@ LOCAL_CFLAGS += -Wno-unused-function
+ LOCAL_MODULE_TAGS := optional
+ LOCAL_MODULE := libexynosgscaler
+ 
+-ifeq ($(BOARD_USES_VENDORIMAGE), true)
++ifeq (true, true)  # j3y17lte: vendor modules without a vendor image (was BOARD_USES_VENDORIMAGE)
+     LOCAL_PROPRIETARY_MODULE := true
+ endif
+ 
+diff --git a/base/libhwc1/Android.mk b/base/libhwc1/Android.mk
+index ee9a9d8..5fa1cd3 100644
+--- a/base/libhwc1/Android.mk
++++ b/base/libhwc1/Android.mk
+@@ -53,7 +53,7 @@ ifeq ($(BOARD_DISABLE_HWC_DEBUG), true)
+ 	COMMON_CFLAGS += -DDISABLE_HWC_DEBUG
+ endif
+ 
+-ifeq ($(BOARD_USES_VENDORIMAGE), true)
++ifeq (true, true)  # j3y17lte: vendor modules without a vendor image (was BOARD_USES_VENDORIMAGE)
+ COMMON_PROPRIETARY_MODULE := true
+ endif
+ 
+diff --git a/base/libhwjpeg/Android.mk b/base/libhwjpeg/Android.mk
+index f5825a4..6eda53d 100644
+--- a/base/libhwjpeg/Android.mk
++++ b/base/libhwjpeg/Android.mk
+@@ -30,7 +30,7 @@ LOCAL_SRC_FILES := hwjpeg-base.cpp hwjpeg-v4l2.cpp ExynosJpegEncoder.cpp \
+ LOCAL_MODULE := libhwjpeg
+ LOCAL_MODULE_TAGS := optional
+ 
+-ifeq ($(BOARD_USES_VENDORIMAGE), true)
++ifeq (true, true)  # j3y17lte: vendor modules without a vendor image (was BOARD_USES_VENDORIMAGE)
+     LOCAL_PROPRIETARY_MODULE := true
+ endif
+ 
+diff --git a/base/libmpp/Android.mk b/base/libmpp/Android.mk
+index f400352..ea0633d 100644
+--- a/base/libmpp/Android.mk
++++ b/base/libmpp/Android.mk
+@@ -32,7 +32,7 @@ LOCAL_EXPORT_C_INCLUDE_DIRS := $(LOCAL_PATH)
+ LOCAL_EXPORT_SHARED_LIBRARY_HEADERS += libexynosgscaler
+ LOCAL_SHARED_LIBRARIES += libexynosgscaler
+ 
+-ifeq ($(BOARD_USES_VENDORIMAGE), true)
++ifeq (true, true)  # j3y17lte: vendor modules without a vendor image (was BOARD_USES_VENDORIMAGE)
+ LOCAL_PROPRIETARY_MODULE := true
+ endif
+ 
+diff --git a/base/libscaler/Android.mk b/base/libscaler/Android.mk
+index 27b99ea..8b3ccb5 100644
+--- a/base/libscaler/Android.mk
++++ b/base/libscaler/Android.mk
+@@ -39,7 +39,7 @@ endif
+ LOCAL_MODULE_TAGS := optional
+ LOCAL_MODULE := libexynosscaler
+ 
+-ifeq ($(BOARD_USES_VENDORIMAGE), true)
++ifeq (true, true)  # j3y17lte: vendor modules without a vendor image (was BOARD_USES_VENDORIMAGE)
+     LOCAL_PROPRIETARY_MODULE := true
+ endif
+ 
