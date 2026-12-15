@@ -1,0 +1,37 @@
+From dadf7838e4cafad128f371121f2e85322d027f67 Mon Sep 17 00:00:00 2001
+From: Lilobast <Lilobast@users.noreply.github.com>
+Date: Mon, 9 Nov 2026 03:36:36 +0100
+Subject: [PATCH] camera: provider: allow disabling the external camera
+ provider
+
+On non-Treble devices cameraserver falls back to loading the provider
+in-process for external/0, which starts the external camera hotplug
+thread. On the Exynos 7570 kernel probing the V4L2 nodes panics the
+kernel (bootloop). ro.vendor.camera.external.disable=true skips it.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Change-Id: I8866fe68f5d5d1498dc32637a4db2ae44d26d27c
+---
+ camera/provider/2.4/default/CameraProvider.cpp | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/camera/provider/2.4/default/CameraProvider.cpp b/camera/provider/2.4/default/CameraProvider.cpp
+index 6313939..671f12d 100644
+--- a/camera/provider/2.4/default/CameraProvider.cpp
++++ b/camera/provider/2.4/default/CameraProvider.cpp
+@@ -620,6 +620,12 @@ ICameraProvider* HIDL_FETCH_ICameraProvider(const char* name) {
+         }
+         return provider;
+     } else if (strcmp(name, kExternalProviderName) == 0) {
++        // Some kernels (e.g. Samsung Exynos 7570) panic when the external
++        // camera hotplug thread probes their V4L2 codec/scaler nodes.
++        if (property_get_bool("ro.vendor.camera.external.disable", false)) {
++            ALOGI("%s: external camera provider disabled by property", __FUNCTION__);
++            return nullptr;
++        }
+         ExternalCameraProvider* provider = new ExternalCameraProvider();
+         return provider;
+     }
+-- 
+2.25.1
+

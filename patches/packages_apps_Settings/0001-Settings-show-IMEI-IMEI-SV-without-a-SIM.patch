@@ -1,0 +1,40 @@
+From 566f3885bcdf90afb6301a0b2fcc5fbcbee28b4d Mon Sep 17 00:00:00 2001
+From: Lilobast <Lilobast@users.noreply.github.com>
+Date: Sat, 14 Nov 2026 22:29:17 +0100
+Subject: [PATCH] Settings: show IMEI/IMEI SV without a SIM
+
+The IMEI belongs to the device; Pie only filled the GSM IMEI dialog when a
+subscription existed, so it was empty without a SIM. Android 10 shows it
+unconditionally.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Change-Id: Ie7167de11a109c380a3fa6f5243e1395c8efed92
+---
+ .../deviceinfo/imei/ImeiInfoDialogController.java        | 9 ++++-----
+ 1 file changed, 4 insertions(+), 5 deletions(-)
+
+diff --git a/src/com/android/settings/deviceinfo/imei/ImeiInfoDialogController.java b/src/com/android/settings/deviceinfo/imei/ImeiInfoDialogController.java
+index d745115..912b405 100644
+--- a/src/com/android/settings/deviceinfo/imei/ImeiInfoDialogController.java
++++ b/src/com/android/settings/deviceinfo/imei/ImeiInfoDialogController.java
+@@ -115,13 +115,12 @@ public class ImeiInfoDialogController {
+     }
+ 
+     private void updateDialogForGsmPhone() {
++        // The IMEI belongs to the device, not the SIM: show it without a SIM too
++        // (as Android 10 does).
+         mDialog.setText(ID_IMEI_VALUE,
+-                mSubscriptionInfo != null ?
+-                getTextAsDigits(mTelephonyManager.getImei(mSlotId)) : "");
++                getTextAsDigits(mTelephonyManager.getImei(mSlotId)));
+         mDialog.setText(ID_IMEI_SV_VALUE,
+-                mSubscriptionInfo != null ?
+-                getTextAsDigits(mTelephonyManager.
+-                        getDeviceSoftwareVersion(mSlotId)) : "");
++                getTextAsDigits(mTelephonyManager.getDeviceSoftwareVersion(mSlotId)));
+         // device is not CDMA, do not display CDMA features
+         mDialog.removeViewFromScreen(ID_CDMA_SETTINGS);
+     }
+-- 
+2.25.1
+

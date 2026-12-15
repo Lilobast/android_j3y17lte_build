@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- LineageOS 16.0 for the Samsung Galaxy J3 2017 (SM-J330FN, j3y17lte, Exynos 7570).
+     Copy to .repo/local_manifests/ of a LineageOS 16.0 tree, then repo sync.
+     vendor/samsung/j3y17lte isn't published (Samsung's files): device/samsung/j3y17lte/extract-files.sh
+     generates it from the stock firmware J330FNXXS4CUD5. -->
+<manifest>
+  <remote name="lilobast" fetch="https://github.com/Lilobast" />
+
+  <project name="android_device_samsung_j3y17lte" path="device/samsung/j3y17lte" remote="lilobast" revision="lineage-16.0" />
+  <!-- Kernel 3.18.91 (stock J330FNXXS4CUD5 base, Exynos7570 community lineage-16.0) + the j3y17lte changes -->
+  <project name="android_kernel_samsung_exynos7570" path="kernel/samsung/exynos7570" remote="lilobast" revision="lineage-16.0-j3" />
+
+  <!-- Samsung common bits: mkbootimg.mk with Samsung dt image, dtbhtool, lineagehw -->
+  <project name="LineageOS/android_hardware_samsung" path="hardware/samsung" remote="github" revision="lineage-16.0" />
+  <project name="LineageOS/android_packages_resources_devicesettings" path="packages/resources/devicesettings" remote="github" revision="lineage-16.0" />
+</manifest>
