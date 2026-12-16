@@ -1,0 +1,147 @@
+From 2d1846c6ae950fd7c88c7c7074d8457ad1dbdf17 Mon Sep 17 00:00:00 2001
+From: Lilobast <Lilobast@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 14:28:04 +0100
+Subject: [PATCH] camera: optional front LED flash for HAL1 devices
+ (ro.vendor.camera.front_flash_node)
+
+Some HAL1 drivers only offer a screen flash on the front camera even though the
+board has a front LED with a sysfs torch node. When the property names that node,
+the wrapper advertises flash-mode off/on/torch for ro.vendor.camera.front_flash_id
+(default 1), strips flash-mode before it reaches the HAL, and drives the LED itself:
+torch keeps it on, on lights it for the capture.
+
+Change-Id: I148ee131e5c6f06cfae6f7b9898cc30cc8800867
+---
+ camera/device/1.0/default/CameraDevice.cpp | 81 +++++++++++++++++++++-
+ 1 file changed, 80 insertions(+), 1 deletion(-)
+
+diff --git a/camera/device/1.0/default/CameraDevice.cpp b/camera/device/1.0/default/CameraDevice.cpp
+index ad27eeb..f757334 100644
+--- a/camera/device/1.0/default/CameraDevice.cpp
++++ b/camera/device/1.0/default/CameraDevice.cpp
+@@ -21,6 +21,10 @@
+ #include <log/log.h>
+ #include <utils/Trace.h>
+ #include <thread>
++#include <chrono>
++#include <cutils/properties.h>
++#include <fcntl.h>
++#include <unistd.h>
+ 
+ #include <media/hardware/HardwareAPI.h> // For VideoNativeHandleMetadata
+ #include "CameraDevice_1_0.h"
+@@ -413,6 +417,47 @@ void CameraDevice::sPutMemory(camera_memory_t *data) {
+ }
+ 
+ // Callback forwarding methods
++// Optional front LED flash driven from the HIDL wrapper, for HAL1 drivers that only offer a
++// screen ("LCD") flash on the front camera. Enabled by ro.vendor.camera.front_flash_node
++// (a sysfs node taking 1/0) for camera ro.vendor.camera.front_flash_id (default "1").
++static std::string gFrontFlashMode = "off";
++
++static std::string frontFlashNode(const std::string& cameraId) {
++    char node[PROPERTY_VALUE_MAX], id[PROPERTY_VALUE_MAX];
++    property_get("ro.vendor.camera.front_flash_node", node, "");
++    property_get("ro.vendor.camera.front_flash_id", id, "1");
++    return cameraId == id ? std::string(node) : std::string();
++}
++
++static void setFrontLed(const std::string& node, bool on) {
++    int fd = ::open(node.c_str(), O_WRONLY | O_CLOEXEC);
++    if (fd < 0) {
++        ALOGE("%s: cannot open %s: %s", __FUNCTION__, node.c_str(), strerror(errno));
++        return;
++    }
++    if (::write(fd, on ? "1" : "0", 1) != 1) {
++        ALOGE("%s: cannot write %s: %s", __FUNCTION__, node.c_str(), strerror(errno));
++    }
++    ::close(fd);
++}
++
++// Returns the value of key in a "k=v;k=v" parameter string and removes the entry.
++static std::string takeParam(std::string& params, const std::string& key) {
++    size_t pos = 0;
++    while (pos < params.size()) {
++        size_t end = params.find(';', pos);
++        if (end == std::string::npos) end = params.size();
++        if (params.compare(pos, key.size() + 1, key + "=") == 0) {
++            std::string val = params.substr(pos + key.size() + 1, end - pos - key.size() - 1);
++            params.erase(pos, end < params.size() ? end - pos + 1 : end - pos);
++            if (!params.empty() && params.back() == ';') params.pop_back();
++            return val;
++        }
++        pos = end + 1;
++    }
++    return std::string();
++}
++
+ void CameraDevice::sNotifyCb(int32_t msg_type, int32_t ext1, int32_t ext2, void *user) {
+     ALOGV("%s", __FUNCTION__);
+     CameraDevice* object = static_cast<CameraDevice*>(user);
+@@ -993,6 +1038,17 @@ Return<Status> CameraDevice::takePicture() {
+         return Status::OPERATION_NOT_SUPPORTED;
+     }
+     if (mDevice->ops->take_picture) {
++        std::string node = frontFlashNode(mCameraId);
++        if (!node.empty() && gFrontFlashMode == "on") {
++            setFrontLed(node, true);
++            std::this_thread::sleep_for(std::chrono::milliseconds(500)); // let AE settle
++            Status st = getHidlStatus(mDevice->ops->take_picture(mDevice));
++            std::thread([node]() {
++                std::this_thread::sleep_for(std::chrono::milliseconds(1000));
++                if (gFrontFlashMode != "torch") setFrontLed(node, false);
++            }).detach();
++            return st;
++        }
+         return getHidlStatus(mDevice->ops->take_picture(mDevice));
+     }
+     return Status::ILLEGAL_ARGUMENT;
+@@ -1019,6 +1075,16 @@ Return<Status> CameraDevice::setParameters(const hidl_string& params) {
+         return Status::OPERATION_NOT_SUPPORTED;
+     }
+     if (mDevice->ops->set_parameters) {
++        std::string node = frontFlashNode(mCameraId);
++        if (!node.empty()) {
++            std::string p = params;
++            std::string mode = takeParam(p, "flash-mode");
++            if (mode == "on" || mode == "off" || mode == "torch") {
++                if (mode != gFrontFlashMode) setFrontLed(node, mode == "torch");
++                gFrontFlashMode = mode;
++            }
++            return getHidlStatus(mDevice->ops->set_parameters(mDevice, p.c_str()));
++        }
+         return getHidlStatus(mDevice->ops->set_parameters(mDevice, params.c_str()));
+     }
+     return Status::ILLEGAL_ARGUMENT;
+@@ -1035,7 +1101,15 @@ Return<void> CameraDevice::getParameters(getParameters_cb _hidl_cb) {
+     }
+     if (mDevice->ops->get_parameters) {
+         char *temp = mDevice->ops->get_parameters(mDevice);
+-        outStr = temp;
++        if (!frontFlashNode(mCameraId).empty()) {
++            std::string p = temp;
++            takeParam(p, "flash-mode");
++            takeParam(p, "flash-mode-values");
++            p += ";flash-mode=" + gFrontFlashMode + ";flash-mode-values=off,on,torch";
++            outStr = p;
++        } else {
++            outStr = temp;
++        }
+         if (mDevice->ops->put_parameters) {
+             mDevice->ops->put_parameters(mDevice, temp);
+         } else {
+@@ -1067,6 +1141,11 @@ Return<void> CameraDevice::close() {
+ 
+ void CameraDevice::closeLocked() {
+     ALOGI("Closing camera %s", mCameraId.c_str());
++    std::string node = frontFlashNode(mCameraId);
++    if (!node.empty() && gFrontFlashMode != "off") {
++        setFrontLed(node, false);
++        gFrontFlashMode = "off";
++    }
+     if(mDevice) {
+         int rc = mDevice->common.close(&mDevice->common);
+         if (rc != OK) {
+-- 
+2.25.1
+
