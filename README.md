@@ -49,6 +49,20 @@ Notes:
   put the GApps zip in the same folder, flash only the helper, and it works around all three for that TWRP session and
   runs the GApps installer itself.
 
+## Open-source instead of stock
+Built from source in place of Samsung's binaries (the kernel drivers are the stock ones):
+- **Audio**: Samsung audio HAL (`hardware/audio-hal-samsung-hardware` in the device tree), TFA9896 speaker amplifier
+  (`hardware/amplifier`, NXP TFA library `hardware/tfa98xx`, stock `Tfa9896.cnt` container), call audio through the
+  open RIL client (`libvndsecril-client`), AOSP audio service, effects and policy. Mic gains come from stock `mixer_gains.xml`.
+- **Sensors**: `sensors.j3` sub-HAL (accelerometer, proximity) under the AOSP 2.1 multihal.
+- **NFC**: LineageOS Samsung NFC HAL (`hardware/samsung/nfc`); firmware and RF registers are stock data files.
+- **DRM**: AOSP default and ClearKey services (Widevine stays stock).
+- **Wi-Fi/Bluetooth**: LineageOS SCSC stack (firmware is stock).
+- AOSP `libtinycompress`, `libalsautils`, USB audio HAL.
+
+Still stock (no open-source replacement for this hardware): Mali-T720 GLES, display composer (HWC), camera, RIL/modem,
+GPS, keymaster/gatekeeper (TEE), video codecs (OMX), Widevine.
+
 ## Patches
 | Project | Why |
 |---|---|
@@ -69,8 +83,8 @@ Before the linux-stable merge: default `PLATFORM_VERSION=9`; remove committed bu
 status and `setenforce`; mDNIe `rgb_gain` node; DEFEX off on an unlocked bootloader (SD cards wouldn't mount);
 Mali-T720 DVFS thresholds; zram LZ4; `fips_fmp_hmac` host helper with lld; bring-up config (non-user builds only);
 SCSC Wi-Fi private commands from 32-bit userspace. Merge with linux-stable v3.18.140, then: ion handle fix;
-v4l2-compat-ioctl32 `reserved` fields for 32-bit QBUF (panic when the HWC scaled a video layer); mDNIe gain layout
-(no visible effect: the TD4100 panel stores but doesn't apply these registers).
+v4l2-compat-ioctl32 `reserved` fields for 32-bit QBUF (panic when the HWC scaled a video layer). (An mDNIe gain layout
+change was tried and reverted: the TD4100 panel stores but doesn't apply these registers.)
 
 ## Credits
 - **The LineageOS Project, CyanogenMod and the Android Open Source Project**: the OS, `hardware/samsung`, the open-source SCSC Wi-Fi/BT stack.
@@ -78,6 +92,9 @@ v4l2-compat-ioctl32 `reserved` fields for 32-bit QBUF (panic when the HWC scaled
 - **Samsung**: kernel source (Samsung Open Source Release Center) and the stock firmware.
 - **Greg Kroah-Hartman and the linux-stable maintainers**: the 3.18.y stable releases merged into this kernel.
 - **ashyx**: TWRP 3.3.1 for the J3 2017.
+- **Christopher N. Hesse and the LineageOS Project**: the Samsung audio HAL, amplifier module and RIL client the open audio stack is based on.
+- **NXP Semiconductors**: TFA98xx host software (speaker amplifier library).
+- **The LineageOS Project**: Samsung NFC HAL (`android_hardware_samsung_nfc`).
 - **Christopher N. Hesse, j3y17lte-dev (Tri, marohinmark), RunningMango, OpenExynos (yEsPaP)**: earlier Exynos 7570 trees used as reference.
 
 This port was developed with the help of an AI coding assistant. Everything was tested on an SM-J330FN.

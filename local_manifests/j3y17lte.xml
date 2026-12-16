@@ -10,6 +10,7 @@
   <project name="android_kernel_samsung_exynos7570" path="kernel/samsung/exynos7570" remote="lilobast" revision="lineage-18.1" />
 
   <project name="LineageOS/android_hardware_samsung" path="hardware/samsung" remote="github" revision="lineage-18.1" />
+  <project name="LineageOS/android_hardware_samsung_nfc" path="hardware/samsung/nfc" remote="github" revision="lineage-18.1" />
   <!-- Open-source Samsung SCSC Wi-Fi/BT (replaces the stock wifi HAL, wpa_supplicant/hostapd and libbt-vendor) -->
   <project name="LineageOS/android_hardware_samsung_slsi_scsc_wifibt_wifi_hal" path="hardware/samsung_slsi/scsc_wifibt/wifi_hal" remote="github" revision="lineage-18.1" />
   <project name="LineageOS/android_hardware_samsung_slsi_scsc_wifibt_wpa_supplicant_lib" path="hardware/samsung_slsi/scsc_wifibt/wpa_supplicant_lib" remote="github" revision="lineage-18.1" />
