@@ -1,0 +1,47 @@
+From b16b9de70e86b0c3372a87983667b840a9a69009 Mon Sep 17 00:00:00 2001
+From: Lilobast <Lilobast@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 14:04:01 +0100
+Subject: [PATCH] camera: deliver HAL1 focus-move notifications asynchronously
+
+The Exynos HAL stops preview from setPreviewWindow and waits for its
+continuous-AF thread, which can be blocked in a synchronous focus-move
+callback to cameraserver while cameraserver holds the client lock.
+The camera then stays stuck until the provider restarts.
+
+Change-Id: I1ef4e373998c17d207d47e5ac04ef76f652ffb5d
+---
+ camera/device/1.0/default/CameraDevice.cpp | 11 +++++++++++
+ 1 file changed, 11 insertions(+)
+
+diff --git a/camera/device/1.0/default/CameraDevice.cpp b/camera/device/1.0/default/CameraDevice.cpp
+index cbea3f0..ad27eeb 100644
+--- a/camera/device/1.0/default/CameraDevice.cpp
++++ b/camera/device/1.0/default/CameraDevice.cpp
+@@ -20,6 +20,7 @@
+ #include <hidlmemory/mapping.h>
+ #include <log/log.h>
+ #include <utils/Trace.h>
++#include <thread>
+ 
+ #include <media/hardware/HardwareAPI.h> // For VideoNativeHandleMetadata
+ #include "CameraDevice_1_0.h"
+@@ -416,6 +417,16 @@ void CameraDevice::sNotifyCb(int32_t msg_type, int32_t ext1, int32_t ext2, void
+     ALOGV("%s", __FUNCTION__);
+     CameraDevice* object = static_cast<CameraDevice*>(user);
+     if (object->mDeviceCallback != nullptr) {
++        if (msg_type == CAMERA_MSG_FOCUS_MOVE) {
++            // Sent from the HAL continuous-AF thread. Delivering it synchronously can deadlock:
++            // cameraserver may hold its client lock in setPreviewWindow/stopPreview while the
++            // HAL waits for that same AF thread to exit.
++            sp<ICameraDeviceCallback> cb = object->mDeviceCallback;
++            std::thread([cb, msg_type, ext1, ext2]() {
++                cb->notifyCallback((NotifyCallbackMsg) msg_type, ext1, ext2);
++            }).detach();
++            return;
++        }
+         object->mDeviceCallback->notifyCallback((NotifyCallbackMsg) msg_type, ext1, ext2);
+     }
+ }
+-- 
+2.25.1
+
