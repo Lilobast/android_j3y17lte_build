@@ -1,0 +1,88 @@
+From dafbf8fdf89417c92f27e7c9f8740d77d8aa91e8 Mon Sep 17 00:00:00 2001
+From: Lilobast <Lilobast@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 05:15:09 +0100
+Subject: [PATCH] power: optional GPU DVFS boost on interaction hints
+
+Devices can define GPU_BOOST_NODE/GPU_BOOST_FREQ/GPU_BOOST_DURATION_MS in
+samsung_power.h to hold the GPU at a minimum frequency for a while after
+INTERACTION and LAUNCH hints, refreshed by every hint.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Change-Id: I82e8dbba8968029b2b171ccf4f8e788e1574f9ff
+---
+ hidl/power/Power.cpp | 38 ++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 38 insertions(+)
+
+diff --git a/hidl/power/Power.cpp b/hidl/power/Power.cpp
+index d76d594..2c65089 100644
+--- a/hidl/power/Power.cpp
++++ b/hidl/power/Power.cpp
+@@ -21,6 +21,10 @@
+ #include <filesystem>
+ #include <fstream>
+ #include <iostream>
++#include <chrono>
++#include <condition_variable>
++#include <mutex>
++#include <thread>
+ #include "samsung_lights.h"
+ #include "samsung_power.h"
+ 
+@@ -99,6 +103,10 @@ out:
+     return Void();
+ }
+ 
++#ifdef GPU_BOOST_NODE
++static void sendGpuBoost();
++#endif
++
+ Return<void> Power::powerHint(PowerHint hint, int32_t data) {
+     if (!initialized) {
+         initialize();
+@@ -115,6 +123,9 @@ Return<void> Power::powerHint(PowerHint hint, int32_t data) {
+         case PowerHint::INTERACTION:
+         case PowerHint::LAUNCH:
+             sendBoostpulse();
++#ifdef GPU_BOOST_NODE
++            sendGpuBoost();
++#endif
+             break;
+         case PowerHint::LOW_POWER:
+             setProfile(data ? PowerProfile::POWER_SAVE : PowerProfile::BALANCED);
+@@ -229,6 +240,33 @@ void Power::setProfile(PowerProfile profile) {
+     }
+ }
+ 
++#ifdef GPU_BOOST_NODE
++/*
++ * Hold the GPU at GPU_BOOST_FREQ for GPU_BOOST_DURATION_MS after the last
++ * interaction hint. Devices whose GPU also composites layers the HWC rejects
++ * (e.g. the notification shade over a video) otherwise start each animation
++ * at the lowest DVFS step.
++ */
++static void sendGpuBoost() {
++    static std::mutex lock;
++    static std::condition_variable cv;
++    static std::chrono::steady_clock::time_point until;
++    static bool active = false;
++
++    std::lock_guard<std::mutex> guard(lock);
++    until = std::chrono::steady_clock::now() + std::chrono::milliseconds(GPU_BOOST_DURATION_MS);
++    if (active) return;
++    active = true;
++    set(GPU_BOOST_NODE, GPU_BOOST_FREQ);
++    std::thread([] {
++        std::unique_lock<std::mutex> l(lock);
++        while (std::chrono::steady_clock::now() < until) cv.wait_until(l, until);
++        set(GPU_BOOST_NODE, "0");
++        active = false;
++    }).detach();
++}
++#endif
++
+ void Power::sendBoostpulse() {
+     // the boostpulse node is only valid for the LITTLE cluster
+     set(cpuInteractivePaths.front() + "/boostpulse", "1");
+-- 
+2.25.1
+
