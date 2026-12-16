@@ -9,7 +9,7 @@ port, Android 9). The rest is in:
 |---|---|---|
 | [android_device_samsung_j3y17lte](https://github.com/Lilobast/android_device_samsung_j3y17lte) | `lineage-18.1` | Device tree: build config, init/fstab, sepolicy, shims, LiveDisplay HAL, overlays, blob list |
 | [android_kernel_samsung_exynos7570](https://github.com/Lilobast/android_kernel_samsung_exynos7570) | `lineage-18.1` | Kernel 3.18.140: Samsung's J330FNXXS4CUD5 kernel (3.18.91, as packaged by the [Exynos7570](https://github.com/Exynos7570) community, `lineage-16.0` @ e8e87704), our changes, merged with linux-stable v3.18.140. Defconfig `exynos7570-j3y17lte_defconfig` |
-| this repo | `main` | `local_manifests/`, `patches/`, `apply-patches.sh`, `build.sh`, `twrp-usb-fix/` |
+| this repo | `main` | `local_manifests/`, `patches/`, `apply-patches.sh`, `build.sh`, `twrp-usb-fix/`, `gapps-helper/` |
 
 Samsung's proprietary vendor files aren't published (they're Samsung's copyright): `extract-files.sh` takes them from
 the stock firmware.
@@ -43,6 +43,11 @@ Notes:
 - The boot image needs Samsung's `SEANDROIDENFORCE` footer. `hardware/samsung` adds it, and `build.sh` re-adds it after signing.
 - Install from TWRP. TWRP can't decrypt this ROM's encrypted /data (no TWRP for this phone supports keymaster 3).
 - `twrp-usb-fix/`: init script that fixes "USB device not recognized" in TWRP 3.3.1 / 3.7.0 for this phone (add both files to the recovery ramdisk).
+- `gapps-helper/`: GApps zips (MindTheGapps, ARM, Android 11) fail in TWRP on this phone: TWRP reports `uname -m` = armv8l
+  (arm GApps then refuse to install), its recovery.fstab lists the mount point before the device, and it keeps system
+  mounted read-only at /system_root and mounts it again after every zip. `build.sh` builds `j3y17lte-gapps-helper.zip`:
+  put the GApps zip in the same folder, flash only the helper, and it works around all three for that TWRP session and
+  runs the GApps installer itself.
 
 ## Patches
 | Project | Why |

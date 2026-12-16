@@ -1,0 +1,37 @@
+#!/sbin/sh
+# j3y17lte GApps helper: installs a GApps zip (MindTheGapps and others) from TWRP on the Galaxy J3 2017.
+# Put the GApps zip (ARM, Android 11, its name containing "gapps") in the same folder as this zip and flash this one.
+# Changes to the running TWRP session (gone after reboot):
+#  1. TWRP runs 32-bit programs on a 64-bit kernel, so `uname -m` says armv8l and arm GApps abort ("device is arm64").
+#     A uname wrapper reports armv7l (32-bit Android, which is what this ROM is).
+#  2. This TWRP's recovery.fstab lists the mount point first, so installers read "/system" as the device and can't
+#     mount it: add a line with the device first.
+#  3. TWRP keeps system mounted read-only at /system_root, which blocks a read-write mount, and mounts it again
+#     after every zip: unmount it, then run the GApps installer from here, in the same step.
+OUTFD=$2
+ui_print() { echo "ui_print $1" >&$OUTFD; echo "ui_print" >&$OUTFD; }
+ui_print "j3y17lte GApps helper"
+SYS=/dev/block/platform/13540000.dwmmc0/by-name/SYSTEM
+[ -b "$SYS" ] || { ui_print "Not a Galaxy J3 2017 (no $SYS): nothing changed"; exit 1; }
+if [ "$(/sbin/busybox uname -m)" = armv8l ] && ! grep -q "j3y17lte-gapps-helper" /sbin/uname 2>/dev/null; then
+  rm -f /sbin/uname
+  printf '#!/sbin/sh\n# j3y17lte-gapps-helper\nif [ "$1" = "-m" ]; then echo armv7l; else exec /sbin/busybox uname "$@"; fi\n' > /sbin/uname
+  chmod 755 /sbin/uname
+  ui_print "- uname -m now reports armv7l"
+fi
+if ! grep -qE "^$SYS[[:blank:]]+/system[[:blank:]]" /etc/recovery.fstab; then
+  echo "$SYS /system ext4 rw 0 0" >> /etc/recovery.fstab
+  ui_print "- /system added to recovery.fstab"
+fi
+DIR=$(dirname "$3")
+G=$(ls "$DIR"/*.zip 2>/dev/null | grep -i gapps | grep -v j3y17lte-gapps-helper | head -n1)
+[ -n "$G" ] || { ui_print "No GApps zip found next to this zip in $DIR: put it there and flash this zip again"; exit 1; }
+umount /system_root 2>/dev/null; umount /system 2>/dev/null
+ui_print "- system unmounted"
+ui_print "Installing $(basename "$G")"
+rm -f /tmp/gapps-update-binary
+unzip -p "$G" META-INF/com/google/android/update-binary > /tmp/gapps-update-binary || { ui_print "Can't read $G"; exit 1; }
+sh /tmp/gapps-update-binary "$1" "$2" "$G"
+RC=$?
+rm -f /tmp/gapps-update-binary
+exit $RC
