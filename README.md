@@ -59,6 +59,9 @@ Built from source in place of Samsung's binaries (the kernel drivers are the sto
 - **DRM**: AOSP default and ClearKey services (Widevine stays stock).
 - **Wi-Fi/Bluetooth**: LineageOS SCSC stack (firmware is stock).
 - AOSP `libtinycompress`, `libalsautils`, USB audio HAL.
+- AOSP HIDL services around the stock HALs: keymaster, gatekeeper, memtrack and configstore (the TEE, memtrack
+  modules stay stock), vendor `toolbox`, feature permission and Google codec lists. The graphics allocator/mapper
+  stay the stock Pie builds: the AOSP ones break the camera with the stock Mali gralloc.
 
 Still stock (no open-source replacement for this hardware): Mali-T720 GLES, display composer (HWC), camera, RIL/modem,
 GPS, keymaster/gatekeeper (TEE), video codecs (OMX), Widevine.
