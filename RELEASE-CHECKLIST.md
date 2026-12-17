@@ -44,6 +44,7 @@ Mark each line pass / fail / not tested, and keep the filled copy with the relea
 - [ ] Headphone jack: playback, plug/unplug switches output, headset mic
 - [ ] Recorder: mic level is normal, voice not distorted, no crash
 - [ ] Video recording has sound
+- [ ] FM Radio (headphones as antenna): plays, seek finds stations, station name (RDS) shows, switch to speaker and back without a reboot. A buzz every ~2 s while on USB is charger noise, not a bug
 
 ## 7. Camera
 - [ ] Rear and front preview, photo saved
